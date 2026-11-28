@@ -28,9 +28,17 @@ const POLL_EVERY: Duration = Duration::from_millis(4);
 /// the remote side would auto-repeat the key in the meantime.
 const MAX_EVENTS_PER_SLOT: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatus {
+    Connecting,
+    AuthenticatingMac,
+    NegotiatingVeNCrypt,
+    WaitingForDesktop,
+}
+
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
-    Status(String),
+    Status(SessionStatus),
     Connected { width: u16, height: u16 },
     FrameReady { generation: u64 },
     Clipboard(String),
@@ -197,10 +205,7 @@ async fn run(
         let _ = event_tx.send(e);
     };
 
-    send(SessionEvent::Status(format!(
-        "Connecting to {}:{}…",
-        request.host, request.port
-    )));
+    send(SessionEvent::Status(SessionStatus::Connecting));
 
     match connect_and_loop(request, fb, &mut cmd_rx, &send).await {
         Ok(()) => send(SessionEvent::Disconnected),
@@ -307,9 +312,7 @@ async fn connect(
     )? {
         Transport::Plain => vencrypt::RfbStream::plain(tcp, &types),
         Transport::Ard => {
-            send(SessionEvent::Status(
-                "Authenticating with Mac login…".into(),
-            ));
+            send(SessionEvent::Status(SessionStatus::AuthenticatingMac));
             timeout(
                 CONNECT_TIMEOUT,
                 crate::ard::handshake(
@@ -323,7 +326,7 @@ async fn connect(
             vencrypt::RfbStream::authenticated(tcp)
         }
         Transport::VeNCrypt => {
-            send(SessionEvent::Status("Negotiating VeNCrypt…".into()));
+            send(SessionEvent::Status(SessionStatus::NegotiatingVeNCrypt));
             vencrypt::handshake(tcp, &request.host).await?
         }
     };
@@ -347,9 +350,7 @@ async fn session_loop(
 ) -> Result<(), SessionError> {
     use tokio::sync::mpsc::error::TryRecvError;
 
-    send(SessionEvent::Status(
-        "Connected, waiting for desktop…".into(),
-    ));
+    send(SessionEvent::Status(SessionStatus::WaitingForDesktop));
     let mut announced = false;
     let mut last_refresh = Instant::now();
     // One incremental request in flight at a time, like other VNC viewers.

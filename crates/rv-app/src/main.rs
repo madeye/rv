@@ -1,7 +1,9 @@
 mod actions;
 mod app;
+mod i18n;
 mod session_window;
 mod theme;
+mod update;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -53,6 +55,11 @@ fn main() {
             // password may pop a modal Keychain prompt, and the user should
             // see the address book behind it rather than nothing.
             let book = slot.borrow().clone();
+            if let Some(book) = &book
+                && !cfg!(debug_assertions)
+            {
+                book.update(cx, |app, cx| app.check_for_updates(cx));
+            }
             if let (Some(target), Some(book)) = (connect_to, book) {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(150))

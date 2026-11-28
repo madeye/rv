@@ -12,7 +12,7 @@ pub use encodings::encodings_for;
 pub use error::SessionError;
 #[cfg(feature = "test-support")]
 pub use session::SessionTestPeer;
-pub use session::{SessionCommand, SessionEvent, SessionHandle, coalesce_frames};
+pub use session::{SessionCommand, SessionEvent, SessionHandle, SessionStatus, coalesce_frames};
 pub use vencrypt::VENCRYPT_SECURITY_TYPE;
 
 #[cfg(test)]

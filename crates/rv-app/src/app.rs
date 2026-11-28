@@ -19,12 +19,14 @@ use gpui_component::{
 
 use rv_core::{
     AddressBook, ConnectRequest, Connection, ConnectionId, EncryptionMode, QualityPreset,
-    delete_password, load_password, parse_server, save_password,
+    StoreError, delete_password, load_password, parse_server, save_password,
 };
 
 use crate::actions::*;
+use crate::i18n::{Language, Message};
 use crate::session_window;
 use crate::theme;
+use crate::update::{self, Installation, Release};
 
 /// Window body: address book plus GPUI Component overlay layers.
 ///
@@ -65,10 +67,10 @@ enum SidebarFilter {
 }
 
 impl SidebarFilter {
-    fn title(&self) -> String {
+    fn title(&self, lang: Language) -> String {
         match self {
-            Self::All => "All connections".into(),
-            Self::Recents => "Recents".into(),
+            Self::All => lang.text("All connections", "所有连接").into(),
+            Self::Recents => lang.text("Recents", "最近连接").into(),
             Self::Label(l) => l.clone(),
         }
     }
@@ -80,6 +82,16 @@ enum Modal {
     Connection,
     DeleteConfirm { id: ConnectionId, name: String },
     Preferences,
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    Current,
+    Available(Release),
+    Installing,
+    Installed,
+    Failed(Message),
 }
 
 const CARD_WIDTH: Pixels = px(220.);
@@ -105,15 +117,17 @@ pub struct AddressBookApp {
     shared: bool,
     editing: Option<ConnectionId>,
     modal: Modal,
-    status: SharedString,
+    status: Message,
     credential_busy: bool,
+    installation: Result<Installation, String>,
+    update: UpdateState,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AddressBookApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut status: SharedString = "Ready".into();
+        let mut status = Message::new("Ready", "就绪");
         let mut read_only = false;
         let book = match rv_core::StorePaths::default_dir()
             .and_then(AddressBook::load_or_quarantine)
@@ -123,15 +137,17 @@ impl AddressBookApp {
                     tracing::warn!("{w}");
                 }
                 if let Some(w) = warnings.first() {
-                    status = w.clone().into();
+                    status = Message::new(w.clone(), format!("地址簿数据警告：{w}"));
                 }
                 book
             }
             Err(e) => {
                 tracing::warn!("address book unavailable: {e}");
                 read_only = true;
-                status =
-                    format!("Address book unavailable ({e}); changes will not be saved").into();
+                status = Message::new(
+                    format!("Address book unavailable ({e}); changes will not be saved"),
+                    format!("地址簿不可用（{e}），更改将无法保存"),
+                );
                 let scratch = std::env::temp_dir().join(format!("rv-{}", std::process::id()));
                 AddressBook::load(rv_core::StorePaths::in_dir(scratch)).expect("temp address book")
             }
@@ -143,29 +159,37 @@ impl AddressBookApp {
     fn with_book(
         book: AddressBook,
         read_only: bool,
-        status: SharedString,
+        status: Message,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         theme::apply(book.prefs().theme, window, cx);
+        let lang = Language::resolve(book.prefs().language);
+        lang.apply(cx);
 
+        let [
+            search_hint,
+            name_hint,
+            username_hint,
+            password_hint,
+            labels_hint,
+        ] = lang.placeholders();
         let search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search connections…")
+                .placeholder(search_hint)
                 .clean_on_escape()
         });
-        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Office Mac"));
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(name_hint));
         let server_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("host, host:1, host::5901, [::1]:5900")
         });
-        let username_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Mac login name (optional)"));
+        let username_input = cx.new(|cx| InputState::new(window, cx).placeholder(username_hint));
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Password (optional)")
+                .placeholder(password_hint)
                 .masked(true)
         });
-        let labels_input = cx.new(|cx| InputState::new(window, cx).placeholder("work, lab, home"));
+        let labels_input = cx.new(|cx| InputState::new(window, cx).placeholder(labels_hint));
 
         let mut subscriptions = Vec::new();
         for input in [
@@ -220,6 +244,8 @@ impl AddressBookApp {
             modal: Modal::None,
             status,
             credential_busy: false,
+            installation: Installation::current().map_err(|error| error.to_string()),
+            update: UpdateState::Idle,
             focus,
             _subscriptions: subscriptions,
         }
@@ -230,12 +256,12 @@ impl AddressBookApp {
             return;
         }
         if let Err(e) = self.book.save() {
-            self.status = format!("Save failed: {e}").into();
+            self.status = Message::new(format!("Save failed: {e}"), format!("保存失败：{e}"));
         }
     }
 
-    fn set_status(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.status = text.into();
+    fn set_status(&mut self, text: Message, cx: &mut Context<Self>) {
+        self.status = text;
         cx.notify();
     }
 
@@ -310,7 +336,10 @@ impl AddressBookApp {
 
     fn on_properties(&mut self, _: &OpenProperties, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.selected.and_then(|id| self.book.get(id).cloned()) else {
-            self.set_status("Select a connection first", cx);
+            self.set_status(
+                Message::new("Select a connection first", "请先选择连接"),
+                cx,
+            );
             return;
         };
         self.open_editor(Some(&conn), window, cx);
@@ -322,7 +351,10 @@ impl AddressBookApp {
         };
         let mut copy = conn;
         copy.id = ConnectionId::new();
-        copy.name = format!("{} copy", copy.name);
+        copy.name = match Language::current(cx) {
+            Language::English => format!("{} copy", copy.name),
+            Language::Chinese => format!("{}的副本", copy.name),
+        };
         copy.last_connected = None;
         copy.remember_password = false;
         self.selected = Some(copy.id);
@@ -343,7 +375,7 @@ impl AddressBookApp {
         let (host, port) = match parse_server(&server) {
             Ok(v) => v,
             Err(e) => {
-                self.set_status(e, cx);
+                self.set_status(Language::server_error(e), cx);
                 return;
             }
         };
@@ -369,7 +401,7 @@ impl AddressBookApp {
         let id = conn.id;
         let remember = conn.remember_password;
         self.credential_busy = true;
-        self.set_status("Preparing connection…", cx);
+        self.set_status(Message::new("Preparing connection…", "正在准备连接…"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -391,7 +423,7 @@ impl AddressBookApp {
                 this.credential_busy = false;
                 match result {
                     Ok(password) => this.finish_submit(conn, password, connect, window, cx),
-                    Err(error) => this.set_status(error.to_string(), cx),
+                    Err(error) => this.set_status(credential_error(error), cx),
                 }
             });
         })
@@ -428,7 +460,13 @@ impl AddressBookApp {
         if connect {
             self.launch(req, cx);
         } else {
-            self.set_status(format!("Saved {saved_name}"), cx);
+            self.set_status(
+                Message::new(
+                    format!("Saved {saved_name}"),
+                    format!("已保存 {saved_name}"),
+                ),
+                cx,
+            );
         }
         self.focus.focus(window, cx);
     }
@@ -440,7 +478,10 @@ impl AddressBookApp {
             Modal::Preferences => self.close_modal(cx),
             Modal::None => {
                 let Some(id) = self.selected else {
-                    self.set_status("Select a connection to connect", cx);
+                    self.set_status(
+                        Message::new("Select a connection to connect", "请选择要连接的条目"),
+                        cx,
+                    );
                     return;
                 };
                 self.connect_id(id, cx);
@@ -459,9 +500,9 @@ impl AddressBookApp {
         self.credential_busy = true;
         self.set_status(
             if remember {
-                "Unlocking saved password…"
+                Message::new("Unlocking saved password…", "正在解锁已保存的密码…")
             } else {
-                "Preparing connection…"
+                Message::new("Preparing connection…", "正在准备连接…")
             },
             cx,
         );
@@ -481,7 +522,10 @@ impl AddressBookApp {
                 match result {
                     Ok(password) => {
                         let Some(mut conn) = this.book.get(id).cloned() else {
-                            this.set_status("Connection no longer exists", cx);
+                            this.set_status(
+                                Message::new("Connection no longer exists", "连接已不存在"),
+                                cx,
+                            );
                             return;
                         };
                         conn.last_connected = Some(unix_now());
@@ -490,7 +534,7 @@ impl AddressBookApp {
                         this.persist();
                         this.launch(req, cx);
                     }
-                    Err(error) => this.set_status(error.to_string(), cx),
+                    Err(error) => this.set_status(credential_error(error), cx),
                 }
             });
         })
@@ -498,8 +542,11 @@ impl AddressBookApp {
     }
 
     fn launch(&mut self, req: ConnectRequest, cx: &mut Context<Self>) {
-        self.status = format!("Connecting to {}…", req.display_name()).into();
         let title = req.display_name().to_string();
+        self.status = Message::new(
+            format!("Connecting to {title}…"),
+            format!("正在连接 {title}…"),
+        );
         let prefs = self.book.prefs();
         let options = session_window::SessionOptions {
             scale: prefs.default_scale,
@@ -533,7 +580,7 @@ impl AddressBookApp {
                     self.launch(req, cx);
                 }
             }
-            Err(e) => self.set_status(e, cx),
+            Err(e) => self.set_status(Language::server_error(e), cx),
         }
     }
 
@@ -545,7 +592,11 @@ impl AddressBookApp {
             .book
             .get(id)
             .map(|c| c.name.clone())
-            .unwrap_or_else(|| "this connection".into());
+            .unwrap_or_else(|| {
+                Language::current(cx)
+                    .text("this connection", "此连接")
+                    .into()
+            });
         self.selected = Some(id);
         self.modal = Modal::DeleteConfirm { id, name };
         cx.notify();
@@ -558,7 +609,7 @@ impl AddressBookApp {
                     self.selected = None;
                 }
                 self.persist();
-                self.status = "Connection removed".into();
+                self.status = Message::new("Connection removed", "已删除连接");
                 if let SidebarFilter::Label(label) = &self.filter
                     && !self.book.labels().contains(label)
                 {
@@ -566,7 +617,7 @@ impl AddressBookApp {
                 }
             }
             Err(e) => {
-                self.status = format!("Delete failed: {e}").into();
+                self.status = Message::new(format!("Delete failed: {e}"), format!("删除失败：{e}"));
             }
         }
         self.modal = Modal::None;
@@ -597,7 +648,10 @@ impl AddressBookApp {
                     return;
                 }
                 let Some(id) = self.selected else {
-                    self.set_status("Select a connection to delete", cx);
+                    self.set_status(
+                        Message::new("Select a connection to delete", "请选择要删除的连接"),
+                        cx,
+                    );
                     return;
                 };
                 self.ask_delete(id, cx);
@@ -608,6 +662,94 @@ impl AddressBookApp {
 
     fn on_prefs(&mut self, _: &OpenPreferences, _: &mut Window, cx: &mut Context<Self>) {
         self.modal = Modal::Preferences;
+        cx.notify();
+    }
+
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Installing | UpdateState::Installed
+        ) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { update::check() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(Some(release)) => UpdateState::Available(release),
+                    Ok(None) => UpdateState::Current,
+                    Err(error) => UpdateState::Failed(Message::new(
+                        format!("Could not check for updates: {error:#}"),
+                        format!("检查更新失败：{error:#}"),
+                    )),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_clicked(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Available(release) = &self.update else {
+            self.check_for_updates(cx);
+            return;
+        };
+        let installation = match &self.installation {
+            Ok(installation) => installation.clone(),
+            Err(error) => {
+                self.update = UpdateState::Failed(Message::new(
+                    format!("Cannot update this installation: {error}"),
+                    format!("无法更新当前安装：{error}"),
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let release = release.clone();
+        self.update = UpdateState::Installing;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { installation.install(&release) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(()) => UpdateState::Installed,
+                    Err(error) => UpdateState::Failed(Message::new(
+                        format!("Could not install update: {error:#}"),
+                        format!("安装更新失败：{error:#}"),
+                    )),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cycle_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pref = self.book.prefs().language.cycle();
+        self.book.prefs_mut().language = pref;
+        self.persist();
+        let lang = Language::resolve(pref);
+        lang.apply(cx);
+        for (input, text) in [
+            &self.search,
+            &self.name_input,
+            &self.username_input,
+            &self.password_input,
+            &self.labels_input,
+        ]
+        .into_iter()
+        .zip(lang.placeholders())
+        {
+            input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
+        }
         cx.notify();
     }
 
@@ -635,6 +777,7 @@ impl AddressBookApp {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = Language::current(cx);
         let labels = self.book.labels();
         let filter = self.filter.clone();
         let total = self.book.connections().len();
@@ -655,23 +798,26 @@ impl AddressBookApp {
                                     div()
                                         .text_xs()
                                         .text_color(theme::muted(cx))
-                                        .child("Address Book"),
+                                        .child(lang.text("Address Book", "地址簿")),
                                 ),
                         )
                     },
                 ),
             ))
             .child(
-                SidebarGroup::new("Browse").child(
+                SidebarGroup::new(lang.text("Browse", "浏览")).child(
                     SidebarMenu::new().children([
-                        SidebarMenuItem::new(count_label("All connections", total))
-                            .icon(IconName::LayoutDashboard)
-                            .active(filter == SidebarFilter::All)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.filter = SidebarFilter::All;
-                                cx.notify();
-                            })),
-                        SidebarMenuItem::new(count_label("Recents", recent))
+                        SidebarMenuItem::new(count_label(
+                            lang.text("All connections", "所有连接"),
+                            total,
+                        ))
+                        .icon(IconName::LayoutDashboard)
+                        .active(filter == SidebarFilter::All)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.filter = SidebarFilter::All;
+                            cx.notify();
+                        })),
+                        SidebarMenuItem::new(count_label(lang.text("Recents", "最近连接"), recent))
                             .icon(IconName::Calendar)
                             .active(filter == SidebarFilter::Recents)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -682,27 +828,25 @@ impl AddressBookApp {
                 ),
             )
             .when(!labels.is_empty(), |side| {
-                side.child(
-                    SidebarGroup::new("Labels").child(SidebarMenu::new().children(
-                        labels.into_iter().map(|label| {
-                            let selected =
-                                matches!(&filter, SidebarFilter::Label(l) if l == &label);
-                            let count = self.book.filtered("", Some(&label)).len();
-                            let label_for_click = label.clone();
-                            SidebarMenuItem::new(count_label(&label, count))
-                                .icon(IconName::Star)
-                                .active(selected)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.filter = SidebarFilter::Label(label_for_click.clone());
-                                    cx.notify();
-                                }))
-                        }),
-                    )),
-                )
+                side.child(SidebarGroup::new(lang.text("Labels", "标签")).child(
+                    SidebarMenu::new().children(labels.into_iter().map(|label| {
+                        let selected = matches!(&filter, SidebarFilter::Label(l) if l == &label);
+                        let count = self.book.filtered("", Some(&label)).len();
+                        let label_for_click = label.clone();
+                        SidebarMenuItem::new(count_label(&label, count))
+                            .icon(IconName::Star)
+                            .active(selected)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.filter = SidebarFilter::Label(label_for_click.clone());
+                                cx.notify();
+                            }))
+                    })),
+                ))
             })
     }
 
     fn render_card(&self, conn: &Connection, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = Language::current(cx);
         let id = conn.id;
         let selected = self.selected == Some(id);
         let hide = self.book.prefs().hide_screenshots;
@@ -711,7 +855,7 @@ impl AddressBookApp {
         let host = conn.server_display();
         let accent = theme::accent(cx);
         let hover_bg = theme::hover(cx);
-        let last = conn.last_connected.map(relative_time);
+        let last = conn.last_connected.map(|ts| relative_time(ts, lang));
 
         v_flex()
             .id(ElementId::from(format!("card-{id}")))
@@ -770,7 +914,7 @@ impl AddressBookApp {
                                 .ghost()
                                 .icon(IconName::Delete)
                                 .xsmall()
-                                .tooltip("Delete connection")
+                                .tooltip(lang.text("Delete connection", "删除连接"))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.ask_delete(id, cx);
@@ -816,6 +960,7 @@ impl AddressBookApp {
     }
 
     fn render_row(&self, conn: &Connection, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = Language::current(cx);
         let id = conn.id;
         let selected = self.selected == Some(id);
         let hover_bg = theme::hover(cx);
@@ -878,14 +1023,18 @@ impl AddressBookApp {
                     .text_xs()
                     .text_right()
                     .text_color(theme::muted(cx))
-                    .child(conn.last_connected.map(relative_time).unwrap_or_default()),
+                    .child(
+                        conn.last_connected
+                            .map(|ts| relative_time(ts, lang))
+                            .unwrap_or_default(),
+                    ),
             )
             .child(
                 Button::new(SharedString::from(format!("row-del-{id}")))
                     .ghost()
                     .icon(IconName::Delete)
                     .xsmall()
-                    .tooltip("Delete connection")
+                    .tooltip(lang.text("Delete connection", "删除连接"))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.ask_delete(id, cx);
@@ -894,6 +1043,7 @@ impl AddressBookApp {
     }
 
     fn render_new_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = Language::current(cx);
         let accent = theme::accent(cx);
         v_flex()
             .id("card-new")
@@ -923,44 +1073,71 @@ impl AddressBookApp {
                     div()
                         .font_semibold()
                         .text_color(theme::ink(cx))
-                        .child("New connection"),
+                        .child(lang.text("New connection", "新建连接")),
                 ),
             )
     }
 
     fn render_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = Language::current(cx);
         let (title, subtitle): (&str, Option<String>) = match &self.modal {
             Modal::Connection => {
                 if self.editing.is_some() {
-                    ("Connection properties", None)
+                    (lang.text("Connection properties", "连接属性"), None)
                 } else {
-                    ("New connection", None)
+                    (lang.text("New connection", "新建连接"), None)
                 }
             }
             Modal::DeleteConfirm { name, .. } => (
-                "Delete connection",
-                Some(format!("Remove “{name}” from the address book?")),
+                lang.text("Delete connection", "删除连接"),
+                Some(match lang {
+                    Language::English => format!("Remove “{name}” from the address book?"),
+                    Language::Chinese => format!("从地址簿中删除“{name}”？"),
+                }),
             ),
-            Modal::Preferences => ("Preferences", None),
+            Modal::Preferences => (lang.text("Preferences", "偏好设置"), None),
             Modal::None => return div().into_any_element(),
         };
 
         let body: AnyElement = match &self.modal {
             Modal::Connection => v_flex()
                 .gap_3()
-                .child(field("VNC server", Input::new(&self.server_input), cx))
-                .child(field("Name", Input::new(&self.name_input), cx))
-                .child(field("Username", Input::new(&self.username_input), cx))
-                .child(field("Password", Input::new(&self.password_input), cx))
+                .child(field(
+                    lang.text("VNC server", "VNC 服务器"),
+                    Input::new(&self.server_input),
+                    cx,
+                ))
+                .child(field(
+                    lang.text("Name", "名称"),
+                    Input::new(&self.name_input),
+                    cx,
+                ))
+                .child(field(
+                    lang.text("Username", "用户名"),
+                    Input::new(&self.username_input),
+                    cx,
+                ))
+                .child(field(
+                    lang.text("Password", "密码"),
+                    Input::new(&self.password_input),
+                    cx,
+                ))
                 .when(self.editing.is_some() && self.remember_password, |this| {
                     this.child(
                         div()
                             .text_xs()
                             .text_color(theme::muted(cx))
-                            .child("Leave the password blank to keep the saved password."),
+                            .child(lang.text(
+                                "Leave the password blank to keep the saved password.",
+                                "留空以保留已保存的密码。",
+                            )),
                     )
                 })
-                .child(field("Labels", Input::new(&self.labels_input), cx))
+                .child(field(
+                    lang.text("Labels", "标签"),
+                    Input::new(&self.labels_input),
+                    cx,
+                ))
                 .child(connection_options(self, cx))
                 .child(
                     h_flex()
@@ -971,7 +1148,7 @@ impl AddressBookApp {
                             Button::new("modal-cancel")
                                 .debug_selector(|| "modal-cancel".into())
                                 .disabled(self.credential_busy)
-                                .label("Cancel")
+                                .label(lang.text("Cancel", "取消"))
                                 .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
                         )
                         .child(
@@ -979,7 +1156,7 @@ impl AddressBookApp {
                                 .debug_selector(|| "modal-save".into())
                                 .disabled(self.credential_busy)
                                 .outline()
-                                .label("Save")
+                                .label(lang.text("Save", "保存"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_connect(false, window, cx)
                                 })),
@@ -989,7 +1166,7 @@ impl AddressBookApp {
                                 .debug_selector(|| "modal-connect".into())
                                 .disabled(self.credential_busy)
                                 .primary()
-                                .label("Connect")
+                                .label(lang.text("Connect", "连接"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_connect(true, window, cx)
                                 })),
@@ -1001,7 +1178,7 @@ impl AddressBookApp {
                 v_flex()
                     .gap_3()
                     .child(div().text_sm().text_color(theme::muted(cx)).child(
-                        "The saved password and desktop preview for this connection are removed too.",
+                        lang.text("The saved password and desktop preview for this connection are removed too.", "此连接保存的密码和桌面预览也将一并删除。"),
                     ))
                     .child(
                         h_flex()
@@ -1009,10 +1186,10 @@ impl AddressBookApp {
                             .gap_2()
                             .child(
                                 Button::new("del-cancel")
-                                    .label("Cancel")
+                                    .label(lang.text("Cancel", "取消"))
                                     .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
                             )
-                            .child(Button::new("del-ok").danger().label("Delete").on_click(
+                            .child(Button::new("del-ok").danger().label(lang.text("Delete", "删除")).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.confirm_delete(id, cx);
                                 }),
@@ -1027,7 +1204,7 @@ impl AddressBookApp {
                     h_flex().justify_end().child(
                         Button::new("prefs-done")
                             .primary()
-                            .label("Done")
+                            .label(lang.text("Done", "完成"))
                             .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
                     ),
                 )
@@ -1050,6 +1227,8 @@ impl AddressBookApp {
                 v_flex()
                     .id("modal-card")
                     .w(px(480.))
+                    .max_h(relative(0.95))
+                    .overflow_y_scroll()
                     .rounded_lg()
                     .bg(theme::card(cx))
                     .border_1()
@@ -1139,11 +1318,15 @@ impl Focusable for AddressBookApp {
 
 impl Render for AddressBookApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = Language::current(cx);
         let items = self.visible(cx);
         let has_selection = self.selected.is_some();
         let count_text = match items.len() {
-            1 => "1 connection".to_string(),
-            n => format!("{n} connections"),
+            1 => lang.text("1 connection", "1 个连接").to_string(),
+            n => match lang {
+                Language::English => format!("{n} connections"),
+                Language::Chinese => format!("{n} 个连接"),
+            },
         };
 
         v_flex()
@@ -1184,7 +1367,7 @@ impl Render for AddressBookApp {
                             div()
                                 .font_semibold()
                                 .text_color(theme::ink(cx))
-                                .child("RV Viewer"),
+                                .child(lang.text("RV Viewer", "RV 查看器")),
                         ),
                 ),
             )
@@ -1213,9 +1396,9 @@ impl Render for AddressBookApp {
                                 IconName::LayoutDashboard
                             })
                             .tooltip(if self.view_mode == ViewMode::Grid {
-                                "Show as list (⌘L)"
+                                lang.text("Show as list (⌘L)", "列表视图（⌘L）")
                             } else {
-                                "Show as grid (⌘L)"
+                                lang.text("Show as grid (⌘L)", "网格视图（⌘L）")
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_toggle_view(&ToggleViewMode, window, cx);
@@ -1225,7 +1408,14 @@ impl Render for AddressBookApp {
                         Button::new("prefs")
                             .ghost()
                             .icon(IconName::Settings)
-                            .tooltip("Preferences (⌘,)")
+                            .tooltip(if matches!(self.update, UpdateState::Available(_)) {
+                                lang.text(
+                                    "Update available · Preferences (⌘,)",
+                                    "有可用更新 · 偏好设置（⌘,）",
+                                )
+                            } else {
+                                lang.text("Preferences (⌘,)", "偏好设置（⌘,）")
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_prefs(&OpenPreferences, window, cx);
                             })),
@@ -1235,8 +1425,13 @@ impl Render for AddressBookApp {
                         Button::new("props")
                             .ghost()
                             .icon(IconName::Info)
-                            .label("Properties")
-                            .tooltip("Edit the selected connection (⌘I)")
+                            .label(lang.text("Properties", "属性"))
+                            .tooltip(
+                                lang.text(
+                                    "Edit the selected connection (⌘I)",
+                                    "编辑选中的连接（⌘I）",
+                                ),
+                            )
                             .disabled(!has_selection)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_properties(&OpenProperties, window, cx);
@@ -1246,8 +1441,13 @@ impl Render for AddressBookApp {
                         Button::new("delete")
                             .ghost()
                             .icon(IconName::Delete)
-                            .label("Delete")
-                            .tooltip("Delete the selected connection (⌫)")
+                            .label(lang.text("Delete", "删除"))
+                            .tooltip(
+                                lang.text(
+                                    "Delete the selected connection (⌫)",
+                                    "删除选中的连接（⌫）",
+                                ),
+                            )
                             .disabled(!has_selection)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(id) = this.selected {
@@ -1259,8 +1459,13 @@ impl Render for AddressBookApp {
                         Button::new("connect")
                             .outline()
                             .icon(IconName::Play)
-                            .label("Connect")
-                            .tooltip("Connect to the selected entry (↩)")
+                            .label(lang.text("Connect", "连接"))
+                            .tooltip(
+                                lang.text(
+                                    "Connect to the selected entry (↩)",
+                                    "连接到选中的条目（↩）",
+                                ),
+                            )
                             .disabled(!has_selection || self.credential_busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_connect(&ConnectSelected, window, cx);
@@ -1270,7 +1475,7 @@ impl Render for AddressBookApp {
                         Button::new("new")
                             .primary()
                             .icon(IconName::Plus)
-                            .label("New connection")
+                            .label(lang.text("New connection", "新建连接"))
                             .tooltip("⌘N")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_new(&NewConnection, window, cx);
@@ -1302,7 +1507,10 @@ impl Render for AddressBookApp {
                                     .items_baseline()
                                     .gap_2()
                                     .child(
-                                        div().text_lg().font_semibold().child(self.filter.title()),
+                                        div()
+                                            .text_lg()
+                                            .font_semibold()
+                                            .child(self.filter.title(lang)),
                                     )
                                     .child(
                                         div()
@@ -1328,13 +1536,21 @@ impl Render for AddressBookApp {
                             .text_xs()
                             .text_color(theme::muted(cx))
                             .text_ellipsis()
-                            .child(self.status.clone()),
+                            .child(self.status.get(lang)),
                     )
+                    .when(matches!(self.update, UpdateState::Available(_)), |this| {
+                        this.child(div().text_xs().text_color(theme::muted(cx)).child(
+                            lang.text("Update available in Preferences", "可在偏好设置中安装更新"),
+                        ))
+                    })
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme::muted(cx))
-                            .child("Double-click to connect · ⌘N new · ⌘F search"),
+                            .child(lang.text(
+                                "Double-click to connect · ⌘N new · ⌘F search",
+                                "双击连接 · ⌘N 新建 · ⌘F 搜索",
+                            )),
                     ),
             )
             .when(!matches!(self.modal, Modal::None), |this| {
@@ -1351,15 +1567,30 @@ fn unix_now() -> i64 {
 }
 
 /// Human-friendly age of a unix timestamp.
-fn relative_time(ts: i64) -> String {
+fn relative_time(ts: i64, lang: Language) -> String {
     let delta = (unix_now() - ts).max(0);
     match delta {
-        d if d < 60 => "just now".into(),
-        d if d < 3600 => format!("{} min ago", d / 60),
-        d if d < 86_400 => format!("{} h ago", d / 3600),
-        d if d < 30 * 86_400 => format!("{} d ago", d / 86_400),
-        d if d < 365 * 86_400 => format!("{} mo ago", d / (30 * 86_400)),
-        d => format!("{} y ago", d / (365 * 86_400)),
+        d if d < 60 => lang.text("just now", "刚刚").into(),
+        d if d < 3600 => match lang {
+            Language::English => format!("{} min ago", d / 60),
+            Language::Chinese => format!("{} 分钟前", d / 60),
+        },
+        d if d < 86_400 => match lang {
+            Language::English => format!("{} h ago", d / 3600),
+            Language::Chinese => format!("{} 小时前", d / 3600),
+        },
+        d if d < 30 * 86_400 => match lang {
+            Language::English => format!("{} d ago", d / 86_400),
+            Language::Chinese => format!("{} 天前", d / 86_400),
+        },
+        d if d < 365 * 86_400 => match lang {
+            Language::English => format!("{} mo ago", d / (30 * 86_400)),
+            Language::Chinese => format!("{} 个月前", d / (30 * 86_400)),
+        },
+        d => match lang {
+            Language::English => format!("{} y ago", d / (365 * 86_400)),
+            Language::Chinese => format!("{} 年前", d / (365 * 86_400)),
+        },
     }
 }
 
@@ -1417,12 +1648,21 @@ fn field(label: &'static str, input: impl IntoElement, cx: &App) -> impl IntoEle
 }
 
 /// One preference row: label on the left, control on the right.
-fn setting_row(label: &'static str, control: impl IntoElement, cx: &App) -> impl IntoElement {
+fn setting_row(
+    label: impl Into<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> impl IntoElement {
     h_flex()
         .justify_between()
         .items_center()
         .gap_3()
-        .child(div().text_sm().text_color(theme::ink(cx)).child(label))
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme::ink(cx))
+                .child(label.into()),
+        )
         .child(control)
 }
 
@@ -1434,19 +1674,22 @@ fn connection_menu(
     &mut Window,
     &mut Context<gpui_component::menu::PopupMenu>,
 ) -> gpui_component::menu::PopupMenu {
-    move |menu, _, _| {
+    move |menu, _, cx| {
+        let lang = Language::current(cx);
         let connect = book.clone();
         let props = book.clone();
         let dup = book.clone();
         let del = book.clone();
-        menu.item(PopupMenuItem::new("Connect").on_click(move |_, _, cx| {
-            connect.update(cx, |this, cx| {
-                this.selected = Some(id);
-                this.connect_id(id, cx);
-            });
-        }))
+        menu.item(
+            PopupMenuItem::new(lang.text("Connect", "连接")).on_click(move |_, _, cx| {
+                connect.update(cx, |this, cx| {
+                    this.selected = Some(id);
+                    this.connect_id(id, cx);
+                });
+            }),
+        )
         .item(
-            PopupMenuItem::new("Properties…").on_click(move |_, window, cx| {
+            PopupMenuItem::new(lang.text("Properties…", "属性…")).on_click(move |_, window, cx| {
                 props.update(cx, |this, cx| {
                     this.selected = Some(id);
                     this.on_properties(&OpenProperties, window, cx);
@@ -1454,7 +1697,7 @@ fn connection_menu(
             }),
         )
         .item(
-            PopupMenuItem::new("Duplicate").on_click(move |_, window, cx| {
+            PopupMenuItem::new(lang.text("Duplicate", "复制")).on_click(move |_, window, cx| {
                 dup.update(cx, |this, cx| {
                     this.selected = Some(id);
                     this.on_duplicate(&DuplicateSelected, window, cx);
@@ -1462,27 +1705,30 @@ fn connection_menu(
             }),
         )
         .separator()
-        .item(PopupMenuItem::new("Delete…").on_click(move |_, _, cx| {
-            del.update(cx, |this, cx| {
-                this.ask_delete(id, cx);
-            });
-        }))
+        .item(
+            PopupMenuItem::new(lang.text("Delete…", "删除…")).on_click(move |_, _, cx| {
+                del.update(cx, |this, cx| {
+                    this.ask_delete(id, cx);
+                });
+            }),
+        )
     }
 }
 
 fn connection_options(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl IntoElement {
+    let lang = Language::current(cx);
     v_flex()
         .gap_2()
         .pt_2()
         .border_t_1()
         .border_color(theme::line(cx))
         .child(setting_row(
-            "Encryption",
+            lang.text("Encryption", "加密"),
             Button::new("enc")
                 .outline()
                 .small()
-                .label(app.encryption.label())
-                .tooltip("Click to cycle")
+                .label(lang.encryption(app.encryption))
+                .tooltip(lang.text("Click to cycle", "点击切换"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.encryption = this.encryption.cycle();
                     cx.notify();
@@ -1490,12 +1736,12 @@ fn connection_options(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) ->
             cx,
         ))
         .child(setting_row(
-            "Picture quality",
+            lang.text("Picture quality", "画质"),
             Button::new("qual")
                 .outline()
                 .small()
-                .label(app.quality.label())
-                .tooltip("Click to cycle")
+                .label(lang.quality(app.quality))
+                .tooltip(lang.text("Click to cycle", "点击切换"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.quality = this.quality.cycle();
                     cx.notify();
@@ -1509,7 +1755,7 @@ fn connection_options(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) ->
                 .child(
                     Switch::new("remember")
                         .checked(app.remember_password)
-                        .label("Remember password")
+                        .label(lang.text("Remember password", "记住密码"))
                         .on_click(cx.listener(|this, v: &bool, _, cx| {
                             this.remember_password = *v;
                             cx.notify();
@@ -1518,7 +1764,7 @@ fn connection_options(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) ->
                 .child(
                     Switch::new("viewonly")
                         .checked(app.view_only)
-                        .label("View only")
+                        .label(lang.text("View only", "仅查看"))
                         .on_click(cx.listener(|this, v: &bool, _, cx| {
                             this.view_only = *v;
                             cx.notify();
@@ -1527,7 +1773,7 @@ fn connection_options(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) ->
                 .child(
                     Switch::new("shared")
                         .checked(app.shared)
-                        .label("Shared session")
+                        .label(lang.text("Shared session", "共享会话"))
                         .on_click(cx.listener(|this, v: &bool, _, cx| {
                             this.shared = *v;
                             cx.notify();
@@ -1537,6 +1783,7 @@ fn connection_options(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) ->
 }
 
 fn prefs_body(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl IntoElement {
+    let lang = Language::current(cx);
     let prefs = app.book.prefs();
     let theme_pref = prefs.theme;
     let scale = prefs.default_scale;
@@ -1546,7 +1793,18 @@ fn prefs_body(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl In
     v_flex()
         .gap_3()
         .child(setting_row(
-            "Appearance",
+            lang.text("Language / 语言", "语言 / Language"),
+            Button::new("language")
+                .debug_selector(|| "language".into())
+                .outline()
+                .small()
+                .label(lang.preference(prefs.language))
+                .tooltip(lang.text("Click to cycle", "点击切换"))
+                .on_click(cx.listener(|this, _, window, cx| this.cycle_language(window, cx))),
+            cx,
+        ))
+        .child(setting_row(
+            lang.text("Appearance", "外观"),
             Button::new("theme")
                 .outline()
                 .small()
@@ -1555,7 +1813,7 @@ fn prefs_body(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl In
                 } else {
                     IconName::Sun
                 })
-                .label(theme_pref.label())
+                .label(lang.theme(theme_pref))
                 .on_click(cx.listener(|this, _, window, cx| {
                     let next = this.book.prefs().theme.cycle();
                     this.book.prefs_mut().theme = next;
@@ -1566,11 +1824,11 @@ fn prefs_body(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl In
             cx,
         ))
         .child(setting_row(
-            "Default scaling",
+            lang.text("Default scaling", "默认缩放"),
             Button::new("scale")
                 .outline()
                 .small()
-                .label(scale.label())
+                .label(lang.scale(scale))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let next = this.book.prefs().default_scale.cycle();
                     this.book.prefs_mut().default_scale = next;
@@ -1580,7 +1838,7 @@ fn prefs_body(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl In
             cx,
         ))
         .child(setting_row(
-            "Session menu key",
+            lang.text("Session menu key", "会话菜单按键"),
             Button::new("menukey")
                 .outline()
                 .small()
@@ -1598,7 +1856,7 @@ fn prefs_body(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl In
             cx,
         ))
         .child(setting_row(
-            "Pin the session toolbar",
+            lang.text("Pin the session toolbar", "固定会话工具栏"),
             Switch::new("pin")
                 .checked(pin)
                 .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1609,7 +1867,7 @@ fn prefs_body(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl In
             cx,
         ))
         .child(setting_row(
-            "Hide desktop previews",
+            lang.text("Hide desktop previews", "隐藏桌面预览"),
             Switch::new("hide")
                 .checked(hide)
                 .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1629,19 +1887,105 @@ fn prefs_body(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl In
                         .danger()
                         .outline()
                         .small()
-                        .label("Forget all passwords and previews")
+                        .label(lang.text("Forget all passwords and previews", "清除所有密码和预览"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.credential_busy {
                                 return;
                             }
                             match this.book.forget_sensitive() {
-                                Ok(()) => this.status = "Passwords and previews removed".into(),
-                                Err(e) => this.status = format!("Could not forget: {e}").into(),
+                                Ok(()) => {
+                                    this.status = Message::new(
+                                        "Passwords and previews removed",
+                                        "已清除密码和预览",
+                                    )
+                                }
+                                Err(e) => {
+                                    this.status = Message::new(
+                                        format!("Could not forget: {e}"),
+                                        format!("清除失败：{e}"),
+                                    )
+                                }
                             }
                             cx.notify();
                         })),
                 ),
         )
+        .child(update_controls(app, cx))
+}
+
+fn update_controls(app: &AddressBookApp, cx: &mut Context<AddressBookApp>) -> impl IntoElement {
+    let lang = Language::current(cx);
+    let current = env!("CARGO_PKG_VERSION");
+    let title = match lang {
+        Language::English => format!("RV version {current}"),
+        Language::Chinese => format!("RV 版本 {current}"),
+    };
+    let (button, status, disabled): (&str, Option<SharedString>, bool) = match &app.update {
+        UpdateState::Idle => (lang.text("Check for updates", "检查更新"), None, false),
+        UpdateState::Checking => (lang.text("Checking…", "正在检查…"), None, true),
+        UpdateState::Current => (
+            lang.text("Check again", "重新检查"),
+            Some(lang.text("RV is up to date.", "RV 已是最新版本。").into()),
+            false,
+        ),
+        UpdateState::Available(release) => {
+            let version = &release.version;
+            let status = match lang {
+                Language::English => format!("RV {version} is available."),
+                Language::Chinese => format!("RV {version} 已发布。"),
+            };
+            (
+                lang.text("Install update", "安装更新"),
+                Some(status.into()),
+                false,
+            )
+        }
+        UpdateState::Installing => (lang.text("Installing…", "正在安装…"), None, true),
+        UpdateState::Installed => (
+            lang.text("Update installed", "更新已安装"),
+            Some(
+                lang.text(
+                    "Restart RV to finish updating.",
+                    "重新打开 RV 即可完成更新。",
+                )
+                .into(),
+            ),
+            true,
+        ),
+        UpdateState::Failed(error) => (
+            lang.text("Check again", "重新检查"),
+            Some(error.get(lang)),
+            false,
+        ),
+    };
+    v_flex()
+        .gap_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme::line(cx))
+        .child(setting_row(
+            title,
+            Button::new("update")
+                .outline()
+                .small()
+                .label(button)
+                .disabled(disabled)
+                .on_click(cx.listener(|this, _, _, cx| this.update_clicked(cx))),
+            cx,
+        ))
+        .when_some(status, |this, status| {
+            this.child(div().text_xs().text_color(theme::muted(cx)).child(status))
+        })
+}
+
+fn credential_error(error: StoreError) -> Message {
+    match error {
+        StoreError::AuthenticationCancelled => Message::new(
+            "Keychain authentication was cancelled",
+            "已取消钥匙串身份验证",
+        ),
+        error => Message::new(error.to_string(), format!("无法访问已保存的凭据：{error}")),
+    }
 }
 
 fn empty_state(
@@ -1650,27 +1994,53 @@ fn empty_state(
     book_empty: bool,
     cx: &mut Context<AddressBookApp>,
 ) -> impl IntoElement {
+    let lang = Language::current(cx);
     let (title, hint): (String, String) = if !query.trim().is_empty() {
         (
-            format!("No matches for “{}”", query.trim()),
-            "Try another name, host, or label.".into(),
+            match lang {
+                Language::English => format!("No matches for “{}”", query.trim()),
+                Language::Chinese => format!("找不到与“{}”匹配的连接", query.trim()),
+            },
+            lang.text(
+                "Try another name, host, or label.",
+                "请试试其他名称、主机或标签。",
+            )
+            .into(),
         )
     } else if book_empty {
         (
-            "No connections yet".into(),
-            "Create a connection to a VNC server on your network.".into(),
+            lang.text("No connections yet", "还没有连接").into(),
+            lang.text(
+                "Create a connection to a VNC server on your network.",
+                "新建连接以访问网络中的 VNC 服务器。",
+            )
+            .into(),
         )
     } else {
         match filter {
             SidebarFilter::Recents => (
-                "Nothing recent".into(),
-                "Connections you open show up here.".into(),
+                lang.text("Nothing recent", "没有最近连接").into(),
+                lang.text(
+                    "Connections you open show up here.",
+                    "打开过的连接会出现在这里。",
+                )
+                .into(),
             ),
             SidebarFilter::Label(l) => (
-                format!("No connections labelled “{l}”"),
-                "Add the label in a connection's properties.".into(),
+                match lang {
+                    Language::English => format!("No connections labelled “{l}”"),
+                    Language::Chinese => format!("没有带“{l}”标签的连接"),
+                },
+                lang.text(
+                    "Add the label in a connection's properties.",
+                    "在连接属性中添加标签。",
+                )
+                .into(),
             ),
-            SidebarFilter::All => ("No connections".into(), String::new()),
+            SidebarFilter::All => (
+                lang.text("No connections", "没有连接").into(),
+                String::new(),
+            ),
         }
     };
     v_flex()
@@ -1687,7 +2057,7 @@ fn empty_state(
             this.child(
                 Button::new("empty-new")
                     .primary()
-                    .label("New connection")
+                    .label(lang.text("New connection", "新建连接"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_new(&NewConnection, window, cx);
                     })),
@@ -1698,7 +2068,7 @@ fn empty_state(
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the `gpui::*` glob would shadow `#[test]`.
-    use super::{parse_labels, relative_time, unix_now};
+    use super::{Language, parse_labels, relative_time, unix_now};
 
     #[test]
     fn labels_are_trimmed_sorted_and_deduped() {
@@ -1712,10 +2082,13 @@ mod tests {
     #[test]
     fn relative_time_buckets() {
         let now = unix_now();
-        assert_eq!(relative_time(now), "just now");
-        assert_eq!(relative_time(now - 120), "2 min ago");
-        assert_eq!(relative_time(now - 7200), "2 h ago");
-        assert_eq!(relative_time(now - 3 * 86_400), "3 d ago");
+        assert_eq!(relative_time(now, Language::English), "just now");
+        assert_eq!(relative_time(now - 120, Language::English), "2 min ago");
+        assert_eq!(relative_time(now - 7200, Language::English), "2 h ago");
+        assert_eq!(
+            relative_time(now - 3 * 86_400, Language::English),
+            "3 d ago"
+        );
     }
 }
 

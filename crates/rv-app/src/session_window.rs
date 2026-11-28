@@ -16,9 +16,10 @@ use image::{ImageBuffer, Rgba};
 use smallvec::SmallVec;
 
 use rv_core::{CAD_KEYSYMS, ConnectRequest, Keyboard, ScaleMode, XK_ALT_L, XK_CONTROL_L};
-use rv_session::{SessionEvent, SessionHandle};
+use rv_session::{SessionEvent, SessionHandle, SessionStatus};
 
 use crate::actions::*;
+use crate::i18n::{Language, Message};
 use crate::theme;
 
 pub struct SessionOptions {
@@ -76,7 +77,7 @@ pub struct SessionView {
     req: ConnectRequest,
     handle: SessionHandle,
     title: SharedString,
-    status: SharedString,
+    status: Message,
     phase: Phase,
     scale: ScaleMode,
     pin_toolbar: bool,
@@ -130,6 +131,7 @@ impl SessionView {
             cx.observe_window_activation(window, Self::update_local_cursor),
             cx.on_focus(&focus, window, Self::update_local_cursor),
             cx.on_blur(&focus, window, Self::update_local_cursor),
+            cx.observe_global::<Language>(|_, cx| cx.notify()),
         ];
         let SessionOptions {
             scale,
@@ -154,7 +156,7 @@ impl SessionView {
             req,
             handle,
             title: title.into(),
-            status: "Connecting…".into(),
+            status: Message::new("Connecting…", "正在连接…"),
             phase: Phase::Connecting,
             scale,
             pin_toolbar,
@@ -204,6 +206,28 @@ impl SessionView {
         format!("{}:{}", self.req.host, self.req.port)
     }
 
+    fn connection_status(&self, status: SessionStatus) -> Message {
+        match status {
+            SessionStatus::Connecting => {
+                let host = self.host();
+                Message::new(
+                    format!("Connecting to {host}…"),
+                    format!("正在连接 {host}…"),
+                )
+            }
+            SessionStatus::AuthenticatingMac => {
+                Message::new("Authenticating with Mac login…", "正在验证 Mac 登录凭据…")
+            }
+            SessionStatus::NegotiatingVeNCrypt => {
+                Message::new("Negotiating VeNCrypt…", "正在协商 VeNCrypt…")
+            }
+            SessionStatus::WaitingForDesktop => Message::new(
+                "Connected, waiting for desktop…",
+                "已连接，正在等待桌面画面…",
+            ),
+        }
+    }
+
     fn pump(&mut self, cx: &mut Context<Self>) {
         // Rebuild the GPU image at most once per tick: each rebuild copies the
         // whole framebuffer on the UI thread, and this thread also delivers key
@@ -214,28 +238,28 @@ impl SessionView {
         for ev in self.handle.drain() {
             changed = true;
             match ev {
-                SessionEvent::Status(s) => self.status = s.into(),
+                SessionEvent::Status(status) => self.status = self.connection_status(status),
                 SessionEvent::Connected { width, height } => {
                     self.fb_w = width;
                     self.fb_h = height;
                     self.phase = Phase::Connected;
-                    self.status = format!("{width}×{height}").into();
+                    self.status = Message::neutral(format!("{width}×{height}"));
                     self.error = None;
                 }
                 SessionEvent::FrameReady { generation } => frame = Some(generation),
                 SessionEvent::Clipboard(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.status = "Clipboard received".into();
+                    self.status = Message::new("Clipboard received", "已接收剪贴板内容");
                 }
-                SessionEvent::Bell => self.status = "Bell".into(),
+                SessionEvent::Bell => self.status = Message::new("Bell", "远程提示音"),
                 SessionEvent::Error(e) => {
                     self.error = Some(e.clone().into());
-                    self.status = e.into();
+                    self.status = Message::new(e.clone(), format!("会话错误：{e}"));
                 }
                 SessionEvent::Disconnected => {
                     self.local_cursor.set_hidden(false);
                     if self.error.is_none() {
-                        self.status = "Disconnected".into();
+                        self.status = Message::new("Disconnected", "连接已断开");
                     }
                     self.phase = Phase::Ended;
                     self.buttons = 0;
@@ -389,11 +413,14 @@ impl SessionView {
             && let Some(text) = item.text()
         {
             if text.chars().any(|c| c as u32 > 255) {
-                self.status = "Clipboard not sent: RFB carries Latin-1 text only".into();
+                self.status = Message::new(
+                    "Clipboard not sent: RFB carries Latin-1 text only",
+                    "剪贴板发送失败：RFB 仅支持 Latin-1 文本",
+                );
                 return;
             }
             self.handle.copy_text(text);
-            self.status = "Clipboard sent".into();
+            self.status = Message::new("Clipboard sent", "已发送剪贴板内容");
         }
     }
 
@@ -415,7 +442,7 @@ impl SessionView {
         let released = self.keys.release_all();
         self.send_keys(released);
         self.handle.close();
-        self.status = "Disconnecting…".into();
+        self.status = Message::new("Disconnecting…", "正在断开…");
         cx.notify();
     }
 
@@ -424,7 +451,7 @@ impl SessionView {
         self.handle = SessionHandle::spawn(self.req.clone());
         self.phase = Phase::Connecting;
         self.error = None;
-        self.status = "Connecting…".into();
+        self.status = Message::new("Connecting…", "正在连接…");
         self.buttons = 0;
         self.last_generation = 0;
         self.keys = Keyboard::new();
@@ -505,6 +532,7 @@ impl SessionView {
     }
 
     fn render_toolbar(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = Language::current(cx);
         let live = self.phase == Phase::Connected && !self.view_only();
         h_flex()
             .h(theme::toolbar_height())
@@ -522,9 +550,9 @@ impl SessionView {
                     IconName::StarOff
                 },
                 if self.pin_toolbar {
-                    "Unpin toolbar (auto-hide)"
+                    lang.text("Unpin toolbar (auto-hide)", "取消固定工具栏（自动隐藏）")
                 } else {
-                    "Pin toolbar"
+                    lang.text("Pin toolbar", "固定工具栏")
                 },
                 cx.listener(|this, _, _, cx| {
                     this.pin_toolbar = !this.pin_toolbar;
@@ -541,9 +569,9 @@ impl SessionView {
                     IconName::Maximize
                 },
                 if fullscreen {
-                    "Exit full screen (⇧⌘F)"
+                    lang.text("Exit full screen (⇧⌘F)", "退出全屏（⇧⌘F）")
                 } else {
-                    "Full screen (⇧⌘F)"
+                    lang.text("Full screen (⇧⌘F)", "全屏（⇧⌘F）")
                 },
                 cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx)),
             ))
@@ -552,8 +580,8 @@ impl SessionView {
                     .ghost()
                     .text_color(theme::toolbar_fg())
                     .icon(IconName::ResizeCorner)
-                    .label(self.scale.label())
-                    .tooltip("Scaling: click to cycle")
+                    .label(lang.scale(self.scale))
+                    .tooltip(lang.text("Scaling: click to cycle", "点击切换缩放方式"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next = this.scale.cycle();
                         this.set_scale(next, cx);
@@ -564,7 +592,7 @@ impl SessionView {
                 tool_btn(
                     "cad",
                     IconName::SquareTerminal,
-                    "Send Ctrl+Alt+Del",
+                    lang.text("Send Ctrl+Alt+Del", "发送 Ctrl+Alt+Del"),
                     cx.listener(|this, _, _, cx| {
                         this.send_cad();
                         cx.notify();
@@ -573,26 +601,32 @@ impl SessionView {
                 .disabled(!live),
             )
             .child(key_chip(
+                lang,
                 "Ctrl",
                 cx.listener(|this, _, _, _| this.tap_key(XK_CONTROL_L)),
             ))
             .child(key_chip(
+                lang,
                 "Alt",
                 cx.listener(|this, _, _, _| this.tap_key(XK_ALT_L)),
             ))
             .child(key_chip(
+                lang,
                 "Win",
                 cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_SUPER_L)),
             ))
             .child(key_chip(
+                lang,
                 "Tab",
                 cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_TAB)),
             ))
             .child(key_chip(
+                lang,
                 "Esc",
                 cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_ESCAPE)),
             ))
             .child(key_chip(
+                lang,
                 "Caps",
                 cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_CAPS_LOCK)),
             ))
@@ -601,7 +635,7 @@ impl SessionView {
                 tool_btn(
                     "clip",
                     IconName::Copy,
-                    "Send clipboard to remote",
+                    lang.text("Send clipboard to remote", "将剪贴板发送到远程桌面"),
                     cx.listener(|this, _, _, cx| {
                         this.send_clipboard(cx);
                         cx.notify();
@@ -616,7 +650,7 @@ impl SessionView {
                     .text_color(theme::toolbar_muted())
                     .text_ellipsis()
                     .max_w(px(260.))
-                    .child(self.status.clone()),
+                    .child(self.status.get(lang)),
             )
             .child(
                 Button::new("info")
@@ -624,7 +658,7 @@ impl SessionView {
                     .text_color(theme::toolbar_fg())
                     .icon(IconName::Info)
                     .selected(self.info_open)
-                    .tooltip("Connection info")
+                    .tooltip(lang.text("Connection info", "连接信息"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.info_open = !this.info_open;
                         cx.notify();
@@ -635,7 +669,7 @@ impl SessionView {
                     .ghost()
                     .icon(IconName::WindowClose)
                     .text_color(theme::danger(cx))
-                    .tooltip("Disconnect")
+                    .tooltip(lang.text("Disconnect", "断开连接"))
                     .disabled(self.phase == Phase::Ended)
                     .on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))),
             )
@@ -689,6 +723,8 @@ impl SessionView {
     }
 
     fn render_menu(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = Language::current(cx);
+        let key = self.menu_key.to_ascii_uppercase();
         let live = self.phase == Phase::Connected && !self.view_only();
         let scale = self.scale;
         div()
@@ -716,17 +752,17 @@ impl SessionView {
                             .px_2()
                             .py_1()
                             .justify_between()
+                            .child(div().text_xs().text_color(theme::toolbar_muted()).child(
+                                match lang {
+                                    Language::English => format!("{key} menu"),
+                                    Language::Chinese => format!("{key} 菜单"),
+                                },
+                            ))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::toolbar_muted())
-                                    .child(format!("{} menu", self.menu_key.to_ascii_uppercase())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::toolbar_muted())
-                                    .child("Esc to close"),
+                                    .child(lang.text("Esc to close", "按 Esc 关闭")),
                             ),
                     )
                     .child(menu_item(
@@ -737,9 +773,9 @@ impl SessionView {
                             IconName::Maximize
                         },
                         if fullscreen {
-                            "Exit full screen"
+                            lang.text("Exit full screen", "退出全屏")
                         } else {
-                            "Full screen"
+                            lang.text("Full screen", "全屏")
                         },
                         cx.listener(|this, _, window, cx| {
                             this.show_menu = false;
@@ -757,7 +793,7 @@ impl SessionView {
                                     .text_xs()
                                     .w(px(64.))
                                     .text_color(theme::toolbar_muted())
-                                    .child("Scaling"),
+                                    .child(lang.text("Scaling", "缩放")),
                             )
                             .children([ScaleMode::Fit, ScaleMode::Actual, ScaleMode::Stretch].map(
                                 |mode| {
@@ -767,7 +803,7 @@ impl SessionView {
                                         .when(scale != mode, |b| {
                                             b.ghost().text_color(theme::toolbar_fg())
                                         })
-                                        .label(mode.label())
+                                        .label(lang.scale(mode))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.set_scale(mode, cx);
                                         }))
@@ -778,7 +814,7 @@ impl SessionView {
                         menu_item(
                             "m-cad",
                             IconName::SquareTerminal,
-                            "Send Ctrl+Alt+Del",
+                            lang.text("Send Ctrl+Alt+Del", "发送 Ctrl+Alt+Del"),
                             cx.listener(|this, _, _, cx| {
                                 this.show_menu = false;
                                 this.send_cad();
@@ -791,7 +827,7 @@ impl SessionView {
                         menu_item(
                             "m-clip",
                             IconName::Copy,
-                            "Send clipboard",
+                            lang.text("Send clipboard", "发送剪贴板"),
                             cx.listener(|this, _, _, cx| {
                                 this.show_menu = false;
                                 this.send_clipboard(cx);
@@ -804,9 +840,9 @@ impl SessionView {
                         "m-info",
                         IconName::Info,
                         if self.info_open {
-                            "Hide connection info"
+                            lang.text("Hide connection info", "隐藏连接信息")
                         } else {
-                            "Connection info"
+                            lang.text("Connection info", "连接信息")
                         },
                         cx.listener(|this, _, _, cx| {
                             this.show_menu = false;
@@ -822,9 +858,9 @@ impl SessionView {
                             IconName::Star
                         },
                         if self.pin_toolbar {
-                            "Auto-hide toolbar"
+                            lang.text("Auto-hide toolbar", "自动隐藏工具栏")
                         } else {
-                            "Pin toolbar"
+                            lang.text("Pin toolbar", "固定工具栏")
                         },
                         cx.listener(|this, _, _, cx| {
                             this.show_menu = false;
@@ -838,14 +874,14 @@ impl SessionView {
                         menu_item(
                             "m-close",
                             IconName::WindowClose,
-                            "Close window",
+                            lang.text("Close window", "关闭窗口"),
                             cx.listener(|this, _, window, cx| this.close_window(window, cx)),
                         )
                     } else {
                         menu_item(
                             "m-disc",
                             IconName::WindowClose,
-                            "Disconnect",
+                            lang.text("Disconnect", "断开连接"),
                             cx.listener(|this, _, _, cx| {
                                 this.show_menu = false;
                                 this.disconnect(cx);
@@ -856,26 +892,34 @@ impl SessionView {
             )
     }
 
-    fn render_info(&self) -> impl IntoElement {
+    fn render_info(&self, cx: &App) -> impl IntoElement {
+        let lang = Language::current(cx);
+        let key = self.menu_key.to_ascii_uppercase();
         let rows: Vec<(&str, String)> = vec![
-            ("Server", self.host()),
+            (lang.text("Server", "服务器"), self.host()),
             (
-                "Desktop",
+                lang.text("Desktop", "桌面"),
                 if self.fb_w > 0 {
                     format!("{}×{}", self.fb_w, self.fb_h)
                 } else {
                     "—".into()
                 },
             ),
-            ("Scaling", self.scale.label().into()),
-            ("Encryption", self.req.encryption.label().into()),
-            ("Quality", self.req.quality.label().into()),
+            (lang.text("Scaling", "缩放"), lang.scale(self.scale).into()),
             (
-                "Access",
+                lang.text("Encryption", "加密"),
+                lang.encryption(self.req.encryption).into(),
+            ),
+            (
+                lang.text("Quality", "画质"),
+                lang.quality(self.req.quality).into(),
+            ),
+            (
+                lang.text("Access", "权限"),
                 if self.view_only() {
-                    "View only".into()
+                    lang.text("View only", "仅查看").into()
                 } else {
-                    "Full control".into()
+                    lang.text("Full control", "完全控制").into()
                 },
             ),
         ];
@@ -905,14 +949,15 @@ impl SessionView {
                     .text_xs()
                     .text_color(theme::toolbar_muted())
                     .mt_1()
-                    .child(format!(
-                        "{} for the session menu",
-                        self.menu_key.to_ascii_uppercase()
-                    )),
+                    .child(match lang {
+                        Language::English => format!("{key} for the session menu"),
+                        Language::Chinese => format!("按 {key} 打开会话菜单"),
+                    }),
             )
     }
 
     fn render_ended(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = Language::current(cx);
         let failed = self.error.is_some();
         div()
             .id("session-ended")
@@ -951,14 +996,19 @@ impl SessionView {
                                 }),
                             )
                             .child(div().text_lg().font_semibold().child(if failed {
-                                "Connection failed"
+                                lang.text("Connection failed", "连接失败")
                             } else {
-                                "Disconnected"
+                                lang.text("Disconnected", "连接已断开")
                             })),
                     )
                     .child(div().text_sm().text_color(theme::muted(cx)).child(
                         self.error.clone().unwrap_or_else(|| {
-                            format!("The session with {} has ended.", self.host()).into()
+                            let host = self.host();
+                            match lang {
+                                Language::English => format!("The session with {host} has ended."),
+                                Language::Chinese => format!("与 {host} 的会话已结束。"),
+                            }
+                            .into()
                         }),
                     ))
                     .child(
@@ -966,14 +1016,18 @@ impl SessionView {
                             .justify_end()
                             .gap_2()
                             .mt_1()
-                            .child(Button::new("ended-close").label("Close").on_click(
-                                cx.listener(|this, _, window, cx| this.close_window(window, cx)),
-                            ))
+                            .child(
+                                Button::new("ended-close")
+                                    .label(lang.text("Close", "关闭"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_window(window, cx)
+                                    })),
+                            )
                             .child(
                                 Button::new("ended-retry")
                                     .primary()
                                     .icon(IconName::Replace)
-                                    .label("Reconnect")
+                                    .label(lang.text("Reconnect", "重新连接"))
                                     .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
                             ),
                     ),
@@ -981,6 +1035,7 @@ impl SessionView {
     }
 
     fn render_picture(&self, cx: &Context<Self>) -> AnyElement {
+        let lang = Language::current(cx);
         let Some(image) = self.render_image.clone() else {
             return v_flex()
                 .size_full()
@@ -996,7 +1051,7 @@ impl SessionView {
                     div()
                         .text_sm()
                         .text_color(theme::toolbar_muted())
-                        .child(self.status.clone()),
+                        .child(self.status.get(lang)),
                 )
                 .into_any_element();
         };
@@ -1246,7 +1301,7 @@ impl Render for SessionView {
                     .when(!show_pinned && self.phase != Phase::Ended, |this| {
                         this.child(self.render_floating_toolbar(fullscreen, cx))
                     })
-                    .when(self.info_open, |this| this.child(self.render_info()))
+                    .when(self.info_open, |this| this.child(self.render_info(cx)))
                     .when(self.show_menu, |this| {
                         this.child(self.render_menu(fullscreen, cx))
                     })
@@ -1325,6 +1380,7 @@ fn tool_btn(
 }
 
 fn key_chip(
+    lang: Language,
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -1333,7 +1389,10 @@ fn key_chip(
         .ghost()
         .text_color(theme::toolbar_fg())
         .label(label)
-        .tooltip(format!("Send {label}"))
+        .tooltip(match lang {
+            Language::English => format!("Send {label}"),
+            Language::Chinese => format!("发送 {label}"),
+        })
         .on_click(on_click)
 }
 

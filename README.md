@@ -19,6 +19,23 @@ A native desktop VNC viewer written in Rust with [GPUI](https://www.gpui.rs/). D
 - Passwords stored in the OS keychain
 - Touch ID for saved passwords in signed macOS builds (with macOS password fallback)
 
+## Language and updates / 语言与更新
+
+Choose **System**, **English**, or **简体中文** under **Preferences → Language**.
+The choice is saved and applies to open session windows. Release builds check
+the latest stable [GitHub release](https://github.com/yxxbc/rv/releases) at startup.
+In Preferences, you can also check manually and install an available update.
+RV verifies the download against the release's SHA-256 checksums before
+replacing the installed copy. Reopen RV when convenient to finish updating.
+
+在 **偏好设置 → 语言** 中可选择 **跟随系统**、**English** 或 **简体中文**。设置会保存，并立即应用到已打开的会话窗口。
+发布版启动时会检查 GitHub 上的最新稳定版，也可以在偏好设置中手动检查和安装。RV 会先校验安装包的 SHA-256，再替换已安装的应用。
+安装完成后，重新打开 RV 即可使用新版本。
+
+On macOS, copy RV out of the disk image before updating. A Developer ID-signed
+installation accepts only updates that satisfy its existing code-signing
+requirement. / macOS 上请先把 RV 从磁盘映像复制到可写目录。使用 Developer ID 签名的安装只接受符合原有签名要求的更新。
+
 ## Build
 
 ```bash
