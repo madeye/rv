@@ -23,7 +23,7 @@ A native desktop VNC viewer written in Rust with [GPUI](https://www.gpui.rs/). D
 
 Choose **System**, **English**, or **简体中文** under **Preferences → Language**.
 The choice is saved and applies to open session windows. Release builds check
-the latest stable [GitHub release](https://github.com/yxxbc/rv/releases) at startup.
+the latest stable [GitHub release](https://github.com/madeye/rv/releases) at startup.
 In Preferences, you can also check manually and install an available update.
 RV verifies the download against the release's SHA-256 checksums before
 replacing the installed copy. Reopen RV when convenient to finish updating.

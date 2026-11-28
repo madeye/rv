@@ -8,8 +8,8 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const LATEST: &str = "https://api.github.com/repos/yxxbc/rv/releases/latest";
-const DOWNLOADS: &str = "https://github.com/yxxbc/rv/releases/download";
+const LATEST: &str = "https://api.github.com/repos/madeye/rv/releases/latest";
+const DOWNLOADS: &str = "https://github.com/madeye/rv/releases/download";
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 const USER_AGENT: &str = concat!("rv-viewer/", env!("CARGO_PKG_VERSION"));
 
