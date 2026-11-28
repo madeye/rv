@@ -205,7 +205,7 @@ fn handshake_frame_and_input() {
 #[test]
 fn drain_collapses_frame_events_to_newest_generation() {
     let mut events = vec![
-        SessionEvent::Status("a".into()),
+        SessionEvent::Status(crate::SessionStatus::Connecting),
         SessionEvent::FrameReady { generation: 1 },
         SessionEvent::FrameReady { generation: 2 },
         SessionEvent::Bell,

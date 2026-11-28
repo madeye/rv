@@ -19,6 +19,14 @@ rv-session.workspace = true
 anyhow.workspace = true
 image.workspace = true
 smallvec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+semver = "1"
+sha2 = "0.10"
+sys-locale = "0.3"
+tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
 tracing.workspace = true
 tracing-subscriber.workspace = true
 gpui = { git = "https://github.com/zed-industries/zed" }
@@ -26,7 +34,14 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["fo
 gpui-component = { git = "https://github.com/longbridge/gpui-component" }
 gpui-component-assets = { git = "https://github.com/longbridge/gpui-component" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSCursor", "NSImage"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSString"] }
@@ -35,7 +50,6 @@ raw-window-handle = "0.6"
 [dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/zed", features = ["test-support"] }
 rv-session = { workspace = true, features = ["test-support"] }
-tempfile = "3"
 vnc.workspace = true
 
 [package.metadata.bundle]

@@ -1,5 +1,6 @@
 use super::{AddressBookApp, Modal, ViewMode, WindowRoot};
 use crate::actions::*;
+use crate::i18n::{Language, Message};
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px};
 use gpui_component::Root;
 use rv_core::{AddressBook, ConnectRequest, Connection};
@@ -21,7 +22,9 @@ fn setup(
     });
     let mut entity = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| AddressBookApp::with_book(book, false, "Ready".into(), window, cx));
+        let app = cx.new(|cx| {
+            AddressBookApp::with_book(book, false, Message::new("Ready", "就绪"), window, cx)
+        });
         entity = Some(app.clone());
         let shell = cx.new(|_| WindowRoot::new(app));
         Root::new(shell, window, cx)
@@ -94,8 +97,8 @@ fn offscreen_invalid_server_keeps_editor_open(cx: &mut TestAppContext) {
         assert!(matches!(app.modal, Modal::Connection));
         assert!(!app.credential_busy);
         assert!(app.book.connections().is_empty());
-        assert!(!app.status.is_empty());
-        assert_ne!(app.status.as_ref(), "Ready");
+        assert!(!app.status.get(Language::English).is_empty());
+        assert_ne!(app.status.get(Language::English).as_ref(), "Ready");
     });
 }
 
@@ -106,7 +109,7 @@ fn offscreen_busy_editor_blocks_buttons_and_duplicate_actions(cx: &mut TestAppCo
     cx.simulate_input("example.test");
     app.update(cx, |app, cx| {
         app.credential_busy = true;
-        app.status = "Unlocking saved password…".into();
+        app.status = Message::new("Unlocking saved password…", "正在解锁已保存的密码…");
         cx.notify();
     });
     for selector in ["modal-save", "modal-connect", "modal-cancel"] {
@@ -119,7 +122,10 @@ fn offscreen_busy_editor_blocks_buttons_and_duplicate_actions(cx: &mut TestAppCo
         assert!(matches!(app.modal, Modal::Connection));
         assert!(app.book.connections().is_empty());
         assert_eq!(app.server_input.read(cx).value().as_ref(), "example.test");
-        assert_eq!(app.status.as_ref(), "Unlocking saved password…");
+        assert_eq!(
+            app.status.get(Language::English).as_ref(),
+            "Unlocking saved password…"
+        );
     });
     app.update(cx, |app, cx| {
         app.credential_busy = false;
@@ -205,4 +211,26 @@ fn offscreen_username_can_be_cleared_and_does_not_leak_into_new_connection(
             .username
             .is_none()
     );
+}
+
+#[gpui::test]
+fn offscreen_language_switch_preserves_search_and_saves_preference(cx: &mut TestAppContext) {
+    use rv_core::LanguagePref;
+
+    let (app, cx, dir) = setup(cx, vec![]);
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("office");
+    cx.simulate_keystrokes("ctrl-,");
+    click(cx, "language");
+    app.read_with(cx, |_, cx| {
+        assert_eq!(Language::current(cx), Language::English)
+    });
+    click(cx, "language");
+    app.read_with(cx, |app, cx| {
+        assert_eq!(Language::current(cx), Language::Chinese);
+        assert_eq!(app.query(cx), "office");
+        assert_eq!(app.status.get(Language::current(cx)).as_ref(), "就绪");
+    });
+    let book = AddressBook::load(rv_core::StorePaths::in_dir(dir.path().into())).unwrap();
+    assert_eq!(book.prefs().language, LanguagePref::Chinese);
 }

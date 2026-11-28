@@ -215,6 +215,16 @@ impl ConnectRequest {
 /// Default RFB port; `host:N` with `N < 100` is display `N` on top of it.
 pub const DEFAULT_PORT: u16 = 5900;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ServerAddressError {
+    #[error("Enter a VNC server host")]
+    MissingHost,
+    #[error("Invalid IPv6 address")]
+    InvalidIpv6,
+    #[error("Port must be a number from 0 to 65535 (or a display number below 100)")]
+    InvalidPort,
+}
+
 /// Parse a VNC server address the way classic viewers do.
 ///
 /// * `host` → port 5900
@@ -222,24 +232,24 @@ pub const DEFAULT_PORT: u16 = 5900;
 /// * `host:port` (≥ 100) → that port
 /// * `host::port` → that port, even if below 100
 /// * `[ipv6]`, `[ipv6]:N`, `[ipv6]::port`, or a bare IPv6 literal
-pub fn parse_server(input: &str) -> Result<(String, u16), String> {
+pub fn parse_server(input: &str) -> Result<(String, u16), ServerAddressError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err("Enter a VNC server host".into());
+        return Err(ServerAddressError::MissingHost);
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
-            .ok_or_else(|| "Invalid IPv6 address".to_string())?;
+            .ok_or(ServerAddressError::InvalidIpv6)?;
         if host.is_empty() {
-            return Err("Invalid IPv6 address".into());
+            return Err(ServerAddressError::InvalidIpv6);
         }
         if tail.is_empty() {
             return Ok((host.to_string(), DEFAULT_PORT));
         }
         let port = tail
             .strip_prefix(':')
-            .ok_or_else(|| "Invalid IPv6 address".to_string())
+            .ok_or(ServerAddressError::InvalidIpv6)
             .and_then(parse_port_suffix)?;
         return Ok((host.to_string(), port));
     }
@@ -249,7 +259,7 @@ pub fn parse_server(input: &str) -> Result<(String, u16), String> {
             return Ok((trimmed.to_string(), DEFAULT_PORT));
         }
         if host.is_empty() {
-            return Err("Enter a VNC server host".into());
+            return Err(ServerAddressError::MissingHost);
         }
         return Ok((host.to_string(), parse_port_suffix(suffix)?));
     }
@@ -257,7 +267,7 @@ pub fn parse_server(input: &str) -> Result<(String, u16), String> {
 }
 
 /// `suffix` is everything after the first `:`: `N`, `port`, or `:port`.
-fn parse_port_suffix(suffix: &str) -> Result<u16, String> {
+fn parse_port_suffix(suffix: &str) -> Result<u16, ServerAddressError> {
     if let Some(explicit) = suffix.strip_prefix(':') {
         return parse_port(explicit);
     }
@@ -265,9 +275,8 @@ fn parse_port_suffix(suffix: &str) -> Result<u16, String> {
     if n < 100 { Ok(DEFAULT_PORT + n) } else { Ok(n) }
 }
 
-fn parse_port(s: &str) -> Result<u16, String> {
-    const MSG: &str = "Port must be a number from 0 to 65535 (or a display number below 100)";
-    s.parse::<u16>().map_err(|_| MSG.into())
+fn parse_port(s: &str) -> Result<u16, ServerAddressError> {
+    s.parse().map_err(|_| ServerAddressError::InvalidPort)
 }
 
 #[cfg(test)]
