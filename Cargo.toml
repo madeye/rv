@@ -14,7 +14,9 @@ authors = ["Max Lv"]
 anyhow = "1"
 directories = "6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-keyring = { version = "3", features = ["apple-native", "sync-secret-service"] }
+# windows-native is required. Without it, keyring uses an in-memory mock on
+# Windows: set_password succeeds, then the secret dies with the Entry.
+keyring = { version = "3", features = ["apple-native", "sync-secret-service", "windows-native"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
