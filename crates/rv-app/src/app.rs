@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
-    Disableable as _, Icon, IconName, Root, Sizable, StyledExt, TitleBar,
+    Disableable as _, Icon, IconName, Sizable, StyledExt, TITLE_BAR_HEIGHT, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -25,31 +25,6 @@ use rv_core::{
 use crate::actions::*;
 use crate::session_window;
 use crate::theme;
-
-/// Window body: address book plus GPUI Component overlay layers.
-///
-/// Dialogs must not be painted from inside `AddressBookApp::render` — the
-/// dialog builder would `read` that entity while it is still being updated.
-pub struct WindowRoot {
-    address_book: Entity<AddressBookApp>,
-}
-
-impl WindowRoot {
-    pub fn new(address_book: Entity<AddressBookApp>) -> Self {
-        Self { address_book }
-    }
-}
-
-impl Render for WindowRoot {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .relative()
-            .child(self.address_book.clone())
-            .children(Root::render_dialog_layer(window, cx))
-            .children(Root::render_notification_layer(window, cx))
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -140,7 +115,7 @@ impl AddressBookApp {
         Self::with_book(book, read_only, status, window, cx)
     }
 
-    fn with_book(
+    pub(crate) fn with_book(
         book: AddressBook,
         read_only: bool,
         status: SharedString,
@@ -234,7 +209,7 @@ impl AddressBookApp {
         }
     }
 
-    fn set_status(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub(crate) fn set_status(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.status = text.into();
         cx.notify();
     }
@@ -455,6 +430,16 @@ impl AddressBookApp {
         let Some(conn) = self.book.get(id) else {
             return;
         };
+        let title = if conn.name.trim().is_empty() {
+            conn.host.clone()
+        } else {
+            conn.name.clone()
+        };
+        if let Some(existing) = session_window::activate_existing(&conn.host, conn.port, cx) {
+            self.status = existing.status(&title).into();
+            cx.notify();
+            return;
+        }
         let remember = conn.remember_password;
         self.credential_busy = true;
         self.set_status(
@@ -498,7 +483,6 @@ impl AddressBookApp {
     }
 
     fn launch(&mut self, req: ConnectRequest, cx: &mut Context<Self>) {
-        self.status = format!("Connecting to {}…", req.display_name()).into();
         let title = req.display_name().to_string();
         let prefs = self.book.prefs();
         let options = session_window::SessionOptions {
@@ -508,7 +492,8 @@ impl AddressBookApp {
             hide_shots: prefs.hide_screenshots,
             thumb_path: req.connection_id.map(|id| self.book.paths().thumb_path(id)),
         };
-        session_window::open(req, title, options, cx);
+        let outcome = session_window::open(req, title.clone(), options, cx.entity(), cx);
+        self.status = outcome.status(&title).into();
         cx.notify();
     }
 
@@ -632,6 +617,68 @@ impl AddressBookApp {
         self.selected = Some(id);
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let toggle = div().debug_selector(|| "sidebar-toggle".into()).child(
+            SidebarToggleButton::new()
+                .collapsed(self.collapsed)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.on_toggle_sidebar(&ToggleSidebar, window, cx);
+                })),
+        );
+        let title = div()
+            .text_sm()
+            .font_medium()
+            .text_color(theme::ink(cx))
+            .child("RV Viewer");
+
+        // On Windows the title bar content is a caption drag region. The
+        // system consumes the mouse release there, so a button inside it
+        // never receives a click. The toggle sits in the client area beside
+        // that region and shares the bar's height and border.
+        if cfg!(windows) {
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .items_stretch()
+                .bg(theme::title_bar(cx))
+                .border_b_1()
+                .border_color(theme::title_bar_border(cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .h(TITLE_BAR_HEIGHT)
+                        .pl_2()
+                        .child(toggle),
+                )
+                .child(
+                    // TitleBar's own root does not grow. Without a flex child
+                    // around it, the minimize, maximize and close buttons sit
+                    // immediately after the title instead of on the right edge.
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h(TITLE_BAR_HEIGHT)
+                        .justify_center()
+                        .child(
+                            TitleBar::new()
+                                .w_full()
+                                .border_0()
+                                .rounded_tl(px(0.))
+                                .bg(theme::title_bar(cx))
+                                .child(title),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            TitleBar::new()
+                .child(toggle)
+                .child(title)
+                .into_any_element()
+        }
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1165,29 +1212,7 @@ impl Render for AddressBookApp {
             .on_action(cx.listener(Self::on_duplicate))
             .on_action(cx.listener(Self::on_close_modal))
             .on_action(|_: &QuitApp, _, cx| cx.quit())
-            .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .pr_3()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            SidebarToggleButton::new()
-                                .collapsed(self.collapsed)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.collapsed = !this.collapsed;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .font_semibold()
-                                .text_color(theme::ink(cx))
-                                .child("RV Viewer"),
-                        ),
-                ),
-            )
+            .child(self.render_title_bar(cx))
             .child(
                 h_flex()
                     .h(px(48.))

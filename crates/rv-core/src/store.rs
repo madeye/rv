@@ -307,6 +307,19 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// A second lookup must see the password. The mock store keyring uses on
+    /// Windows without `windows-native` keeps the secret only inside the
+    /// Entry that set it, so this fails if passwords are not really saved.
+    #[cfg(windows)]
+    #[test]
+    fn remembered_password_survives_a_new_lookup() {
+        let id = ConnectionId::new();
+        save_password(id, "rv-persist-check").unwrap();
+        let loaded = load_password(id);
+        let _ = delete_password(id);
+        assert_eq!(loaded.unwrap().as_deref(), Some("rv-persist-check"));
+    }
+
     fn tmp_book() -> (AddressBook, tempfile_dir::Guard) {
         let guard = tempfile_dir::Guard::new();
         let paths = StorePaths::in_dir(guard.path().to_path_buf());

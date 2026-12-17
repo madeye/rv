@@ -3,34 +3,34 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rv_core::{ConnectRequest, EncryptionMode};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use vnc::{PixelFormat, VncConnector, VncEvent, X11Event};
 
 use crate::SessionError;
-use crate::compositor::{Apply, Framebuffer};
+use crate::apple::{self, MiscStatus};
+use crate::clipboard::{ClipboardState, InboundCut};
+use crate::codec::{DecoderState, RectOutcome, decode_rect};
+use crate::compositor::Framebuffer;
 use crate::encodings::encodings_for;
-use crate::vencrypt;
+use crate::rfb::{self, Encoding, Rect};
+use crate::vencrypt::{self, RfbTransport, VencryptAuth};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shortest interval between incremental update requests once the previous
 /// one has been answered.
 const REFRESH_EVERY: Duration = Duration::from_millis(16);
-/// Longest interval without a request. Servers hold an incremental request
-/// until the screen changes, so this only matters as a keepalive; it also
-/// nudges vnc-rs's network task, which stops reading while its decoder is
-/// backlogged until the next outgoing message.
-const REFRESH_KEEPALIVE: Duration = Duration::from_millis(250);
-/// How long the loop idles waiting for input before polling decoded frames again.
-const POLL_EVERY: Duration = Duration::from_millis(4);
-/// Decoded frame events applied per scheduling slot. A server streaming
-/// updates must not keep the loop busy so long that a queued key-up waits;
-/// the remote side would auto-repeat the key in the meantime.
-const MAX_EVENTS_PER_SLOT: usize = 64;
+/// Fallback keepalive when a server drops an in-flight update request (for
+/// example across macOS lock screen or display wake).
+const REFRESH_KEEPALIVE: Duration = Duration::from_secs(2);
+/// Flush queued input commands at least this often during a large
+/// `FramebufferUpdate` so key-ups never wait behind hundreds of rectangles.
+const INPUT_DRAIN_RECT_STRIDE: u16 = 16;
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Status(String),
+    RemoteApple,
     Connected { width: u16, height: u16 },
     FrameReady { generation: u64 },
     Clipboard(String),
@@ -39,9 +39,11 @@ pub enum SessionEvent {
     Disconnected,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
-    Input(X11Event),
+    Pointer { x: u16, y: u16, buttons: u8 },
+    Key { keysym: u32, down: bool },
+    CopyText(String),
     Close,
 }
 
@@ -123,19 +125,15 @@ impl SessionHandle {
     }
 
     pub fn pointer(&self, x: u16, y: u16, buttons: u8) {
-        self.send(SessionCommand::Input(X11Event::PointerEvent(
-            (x, y, buttons).into(),
-        )));
+        self.send(SessionCommand::Pointer { x, y, buttons });
     }
 
     pub fn key(&self, keysym: u32, down: bool) {
-        self.send(SessionCommand::Input(X11Event::KeyEvent(
-            (keysym, down).into(),
-        )));
+        self.send(SessionCommand::Key { keysym, down });
     }
 
     pub fn copy_text(&self, text: String) {
-        self.send(SessionCommand::Input(X11Event::CopyText(text)));
+        self.send(SessionCommand::CopyText(text));
     }
 
     pub fn close(&self) {
@@ -146,11 +144,6 @@ impl SessionHandle {
 /// Collapse every `FrameReady` in `events` into a single one carrying the
 /// newest generation, at the position of the last frame event. Every other
 /// event keeps its relative order.
-///
-/// Servers send one rectangle per event, and a busy desktop yields dozens per
-/// frame. Rebuilding the on-screen image once per rectangle stalls the UI
-/// thread badly enough that queued key-ups are delivered late and the remote
-/// auto-repeats the key.
 pub fn coalesce_frames(events: &mut Vec<SessionEvent>) {
     let mut newest: Option<u64> = None;
     let mut last = None;
@@ -193,20 +186,18 @@ async fn run(
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
     event_tx: mpsc::Sender<SessionEvent>,
 ) {
-    let send = |e: SessionEvent| {
-        let _ = event_tx.send(e);
-    };
-
-    send(SessionEvent::Status(format!(
+    let _ = event_tx.send(SessionEvent::Status(format!(
         "Connecting to {}:{}…",
         request.host, request.port
     )));
 
-    match connect_and_loop(request, fb, &mut cmd_rx, &send).await {
-        Ok(()) => send(SessionEvent::Disconnected),
+    match connect_and_loop(request, fb, &mut cmd_rx, &event_tx).await {
+        Ok(()) => {
+            let _ = event_tx.send(SessionEvent::Disconnected);
+        }
         Err(e) => {
-            send(SessionEvent::Error(e.to_string()));
-            send(SessionEvent::Disconnected);
+            let _ = event_tx.send(SessionEvent::Error(e.to_string()));
+            let _ = event_tx.send(SessionEvent::Disconnected);
         }
     }
 }
@@ -215,16 +206,19 @@ async fn connect_and_loop(
     request: ConnectRequest,
     fb: Arc<Mutex<Framebuffer>>,
     cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
-    send: &impl Fn(SessionEvent),
+    event_tx: &mpsc::Sender<SessionEvent>,
 ) -> Result<(), SessionError> {
+    let send = |e: SessionEvent| {
+        let _ = event_tx.send(e);
+    };
     // A close request (window closed, handle dropped) must interrupt the
     // handshake too, not just the running session; otherwise a server that
     // never answers keeps the worker alive for the whole connect timeout.
-    let client = tokio::select! {
-        result = connect(&request, send) => result?,
+    let established = tokio::select! {
+        result = connect(&request, &send) => result?,
         _ = wait_for_close(cmd_rx) => return Ok(()),
     };
-    session_loop(client, fb, cmd_rx, send).await
+    session_loop(established, fb, cmd_rx, &send).await
 }
 
 /// Resolves once the UI asks to close (or drops the handle). Input queued
@@ -233,7 +227,7 @@ async fn wait_for_close(cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Sessio
     loop {
         match cmd_rx.recv().await {
             Some(SessionCommand::Close) | None => return,
-            Some(SessionCommand::Input(_)) => {}
+            Some(_) => {}
         }
     }
 }
@@ -293,179 +287,576 @@ fn choose_transport(
     }
 }
 
+struct Established {
+    transport: RfbTransport,
+    width: u16,
+    height: u16,
+    /// `true` when the server greeted with `RFB 003.889\n` (macOS Screen Sharing).
+    is_apple_server: bool,
+    /// `true` when we echoed `RFB 003.889\n` to Apple Screen Sharing (so
+    /// pointer button bits 1/2 are swapped and Apple aux frames may arrive).
+    apple_wire: bool,
+    /// `true` when connected over RFB 003.889 + ARD with `ClientInit 0x81`,
+    /// enabling single-connection `ViewerInfo` / `AutoPasteboard` / `0x1f`
+    /// bidirectional clipboard exchange.
+    apple_enhanced: bool,
+}
+
 async fn connect(
     request: &ConnectRequest,
     send: &impl Fn(SessionEvent),
-) -> Result<vnc::VncClient, SessionError> {
+) -> Result<Established, SessionError> {
     let addr = format!("{}:{}", request.host, request.port);
     let mut tcp = dial(&addr).await?;
-    let types = vencrypt::read_security_types(&mut tcp).await?;
-    let stream = match choose_transport(
-        request.encryption,
-        &types,
-        request.username.as_ref().is_some_and(|u| !u.is_empty()),
-    )? {
-        Transport::Plain => vencrypt::RfbStream::plain(tcp, &types),
-        Transport::Ard => {
-            send(SessionEvent::Status(
-                "Authenticating with Mac login…".into(),
-            ));
-            timeout(
-                CONNECT_TIMEOUT,
-                crate::ard::handshake(
-                    &mut tcp,
-                    request.username.as_deref(),
-                    request.password.as_deref(),
-                ),
-            )
-            .await
-            .map_err(|_| SessionError::Timeout)??;
-            vencrypt::RfbStream::authenticated(tcp)
-        }
-        Transport::VeNCrypt => {
-            send(SessionEvent::Status("Negotiating VeNCrypt…".into()));
-            vencrypt::handshake(tcp, &request.host).await?
-        }
+    let banner = timeout(CONNECT_TIMEOUT, vencrypt::read_banner(&mut tcp))
+        .await
+        .map_err(|_| SessionError::Timeout)??;
+    let password = request.password.as_deref().unwrap_or_default();
+    let has_username = request.username.as_ref().is_some_and(|u| !u.is_empty());
+    let is_apple_banner = banner == *rfb::RFB_VERSION_ARD;
+    // Echo 003.889 to Apple Screen Sharing when using Mac login (ARD) so its
+    // extended pasteboard messages are available on this connection. Legacy
+    // VncAuth without a username stays on plain RFB 3.8.
+    let apple_wire =
+        is_apple_banner && has_username && request.encryption != EncryptionMode::Always;
+    let client_version = if apple_wire {
+        rfb::RFB_VERSION_ARD
+    } else {
+        rfb::RFB_VERSION_38
     };
+    let types = timeout(
+        CONNECT_TIMEOUT,
+        vencrypt::exchange_version_and_read_types(&mut tcp, client_version),
+    )
+    .await
+    .map_err(|_| SessionError::Timeout)??;
 
-    let password = request.password.clone().unwrap_or_default();
-    let mut connector = VncConnector::new(stream)
-        .set_auth_method(async move { Ok(password) })
-        .allow_shared(request.shared)
-        .set_pixel_format(PixelFormat::bgra());
-    for enc in encodings_for(request.quality) {
-        connector = connector.add_encoding(enc);
-    }
-    Ok(connector.build()?.try_start().await?.finish()?)
+    let (mut transport, apple_enhanced) =
+        match choose_transport(request.encryption, &types, has_username)? {
+            Transport::Plain => {
+                let has_none = types.contains(&vencrypt::SEC_NONE);
+                let has_vnc = types.contains(&vencrypt::SEC_VNC_AUTH);
+                let use_vnc = has_vnc && (!has_none || !password.is_empty());
+                let sec = if use_vnc {
+                    vencrypt::SEC_VNC_AUTH
+                } else {
+                    vencrypt::SEC_NONE
+                };
+                tcp.write_all(&[sec]).await.map_err(SessionError::from_io)?;
+                tcp.flush().await.map_err(SessionError::from_io)?;
+                let mut t = RfbTransport::Plain(tcp);
+                timeout(CONNECT_TIMEOUT, async {
+                    if use_vnc {
+                        rfb::vnc_auth_handshake(&mut t, password).await
+                    } else {
+                        rfb::read_security_result(&mut t).await
+                    }
+                })
+                .await
+                .map_err(|_| SessionError::Timeout)??;
+                (t, false)
+            }
+            Transport::Ard => {
+                send(SessionEvent::Status(
+                    "Authenticating with Mac login…".into(),
+                ));
+                timeout(
+                    CONNECT_TIMEOUT,
+                    crate::ard::handshake(
+                        &mut tcp,
+                        request.username.as_deref(),
+                        request.password.as_deref(),
+                    ),
+                )
+                .await
+                .map_err(|_| SessionError::Timeout)??;
+                (RfbTransport::Plain(tcp), is_apple_banner)
+            }
+            Transport::VeNCrypt => {
+                send(SessionEvent::Status("Negotiating VeNCrypt…".into()));
+                let (mut t, auth) =
+                    timeout(CONNECT_TIMEOUT, vencrypt::handshake(tcp, &request.host))
+                        .await
+                        .map_err(|_| SessionError::Timeout)??;
+                timeout(CONNECT_TIMEOUT, async {
+                    match auth {
+                        VencryptAuth::None => rfb::read_security_result(&mut t).await,
+                        VencryptAuth::Vnc => rfb::vnc_auth_handshake(&mut t, password).await,
+                    }
+                })
+                .await
+                .map_err(|_| SessionError::Timeout)??;
+                (t, false)
+            }
+        };
+
+    // ClientInit + ServerInit
+    let client_init = if apple_enhanced {
+        if request.shared {
+            apple::CLIENT_INIT_SHARED
+        } else {
+            apple::CLIENT_INIT_EXCLUSIVE
+        }
+    } else {
+        u8::from(request.shared)
+    };
+    let (width, height) = timeout(CONNECT_TIMEOUT, async {
+        transport
+            .write_all(&[client_init])
+            .await
+            .map_err(SessionError::from_io)?;
+        transport.flush().await.map_err(SessionError::from_io)?;
+
+        let mut init = [0u8; 24];
+        transport
+            .read_exact(&mut init)
+            .await
+            .map_err(SessionError::from_io)?;
+        let width = u16::from_be_bytes([init[0], init[1]]);
+        let height = u16::from_be_bytes([init[2], init[3]]);
+        crate::codec::check_dimensions(width, height)?;
+        let name_len = u32::from_be_bytes([init[20], init[21], init[22], init[23]]) as usize;
+        if name_len > 0 {
+            rfb::skip_bytes(&mut transport, name_len).await?;
+        }
+
+        if apple_enhanced {
+            transport
+                .write_all(&apple::viewer_info())
+                .await
+                .map_err(SessionError::from_io)?;
+            transport
+                .write_all(&apple::auto_pasteboard(true))
+                .await
+                .map_err(SessionError::from_io)?;
+        }
+
+        transport
+            .write_all(&rfb::set_pixel_format_bgra())
+            .await
+            .map_err(SessionError::from_io)?;
+        let mut encs = encodings_for(request.quality);
+        if !apple_enhanced {
+            encs.push(Encoding::ExtendedClipboard);
+        }
+        transport
+            .write_all(&rfb::set_encodings(&encs))
+            .await
+            .map_err(SessionError::from_io)?;
+        transport
+            .write_all(&rfb::framebuffer_update_request(false, width, height))
+            .await
+            .map_err(SessionError::from_io)?;
+        transport.flush().await.map_err(SessionError::from_io)?;
+        Ok::<_, SessionError>((width, height))
+    })
+    .await
+    .map_err(|_| SessionError::Timeout)??;
+
+    Ok(Established {
+        transport,
+        width,
+        height,
+        is_apple_server: is_apple_banner,
+        apple_wire,
+        apple_enhanced,
+    })
+}
+
+struct LoopState {
+    fb_w: u16,
+    fb_h: u16,
+    apple_wire: bool,
+    apple_enhanced: bool,
+    clipboard: ClipboardState,
+    /// Last clipboard text sent to the Mac on this connection: used to fulfill
+    /// `PasteboardDataNeeded` and suppress echo notifications.
+    last_apple_sent: Option<String>,
+    /// Whether we owe an incremental `FramebufferUpdateRequest` once
+    /// `REFRESH_EVERY` has elapsed since the previous request.
+    refresh_due: bool,
+    last_refresh: Instant,
+    decoder: DecoderState,
 }
 
 async fn session_loop(
-    mut client: vnc::VncClient,
+    established: Established,
     fb: Arc<Mutex<Framebuffer>>,
     cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
     send: &impl Fn(SessionEvent),
 ) -> Result<(), SessionError> {
-    use tokio::sync::mpsc::error::TryRecvError;
+    let (read_half, mut writer) = tokio::io::split(established.transport);
+    let mut reader = BufReader::with_capacity(64 * 1024, read_half);
 
-    send(SessionEvent::Status(
-        "Connected, waiting for desktop…".into(),
-    ));
-    let mut announced = false;
-    let mut last_refresh = Instant::now();
-    // One incremental request in flight at a time, like other VNC viewers.
-    // Firing them unconditionally queues every key event behind a backlog of
-    // requests the server has not answered yet.
-    let mut refresh_answered = true;
+    {
+        let mut guard = fb.lock().expect("framebuffer lock");
+        guard.resize(established.width, established.height);
+    }
+    if established.is_apple_server {
+        send(SessionEvent::RemoteApple);
+    }
+    if established.width > 0 && established.height > 0 {
+        send(SessionEvent::Connected {
+            width: established.width,
+            height: established.height,
+        });
+    } else {
+        send(SessionEvent::Status(
+            "Connected, waiting for desktop…".into(),
+        ));
+    }
+
+    let mut state = LoopState {
+        fb_w: established.width,
+        fb_h: established.height,
+        apple_wire: established.apple_wire,
+        apple_enhanced: established.apple_enhanced,
+        clipboard: ClipboardState::new(),
+        last_apple_sent: None,
+        refresh_due: false,
+        last_refresh: Instant::now(),
+        decoder: DecoderState::new(),
+    };
+
     loop {
-        // Input first: a key-up queued behind frame decoding turns into
-        // auto-repeat on the server, so pixels never take priority over commands.
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(cmd) => {
-                    if !apply_command(&mut client, cmd).await? {
-                        return Ok(());
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    let _ = client.close().await;
-                    return Ok(());
-                }
-            }
+        if !drain_commands(cmd_rx, &mut writer, &mut state, send).await? {
+            let _ = writer.shutdown().await;
+            return Ok(());
         }
 
-        let mut applied = 0;
-        while applied < MAX_EVENTS_PER_SLOT {
-            match client.poll_event().await {
-                Ok(Some(ev)) => {
-                    handle_event(ev, &fb, send, &mut announced);
-                    applied += 1;
-                    refresh_answered = true;
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    let _ = client.close().await;
-                    return Err(e.into());
-                }
-            }
-        }
-        let since_refresh = last_refresh.elapsed();
-        if (refresh_answered && since_refresh >= REFRESH_EVERY)
-            || since_refresh >= REFRESH_KEEPALIVE
-        {
-            last_refresh = Instant::now();
-            refresh_answered = false;
-            let _ = client.input(X11Event::Refresh).await;
-        }
-        if applied == MAX_EVENTS_PER_SLOT {
-            // Backlog: go straight back to the input check instead of idling.
-            tokio::task::yield_now().await;
+        let refresh_interval = if state.refresh_due {
+            REFRESH_EVERY
+        } else {
+            REFRESH_KEEPALIVE
+        };
+        let next_refresh_in = (state.fb_w > 0 && state.fb_h > 0)
+            .then(|| refresh_interval.saturating_sub(state.last_refresh.elapsed()));
+
+        if let Some(Duration::ZERO) = next_refresh_in {
+            send_incremental_refresh(&mut writer, &mut state).await?;
             continue;
         }
 
         tokio::select! {
+            biased;
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None => {
-                        let _ = client.close().await;
+                        let _ = writer.shutdown().await;
                         return Ok(());
                     }
                     Some(cmd) => {
-                        if !apply_command(&mut client, cmd).await? {
+                        if !apply_command(cmd, &mut writer, &mut state, send).await? {
+                            let _ = writer.shutdown().await;
                             return Ok(());
                         }
+                        if !drain_commands(cmd_rx, &mut writer, &mut state, send).await? {
+                            let _ = writer.shutdown().await;
+                            return Ok(());
+                        }
+                        writer.flush().await.map_err(SessionError::from_io)?;
                     }
                 }
             }
-            _ = tokio::time::sleep(POLL_EVERY) => {}
+            _ = async {
+                match next_refresh_in {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                send_incremental_refresh(&mut writer, &mut state).await?;
+            }
+            kind = reader.read_u8() => {
+                let kind = kind.map_err(SessionError::from_io)?;
+                if !handle_server_message(kind, &mut reader, &mut writer, &fb, cmd_rx, &mut state, send).await? {
+                    let _ = writer.shutdown().await;
+                    return Ok(());
+                }
+            }
         }
     }
 }
 
-/// Returns `Ok(false)` once the session should end.
-async fn apply_command(
-    client: &mut vnc::VncClient,
+async fn send_incremental_refresh<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    state: &mut LoopState,
+) -> Result<(), SessionError> {
+    state.refresh_due = false;
+    state.last_refresh = Instant::now();
+    if state.fb_w > 0 && state.fb_h > 0 {
+        writer
+            .write_all(&rfb::framebuffer_update_request(
+                true, state.fb_w, state.fb_h,
+            ))
+            .await
+            .map_err(SessionError::from_io)?;
+        writer.flush().await.map_err(SessionError::from_io)?;
+    }
+    Ok(())
+}
+
+/// Drain all immediately queued commands and flush if any were written.
+/// Returns `Ok(false)` once the session should close.
+async fn drain_commands<W: AsyncWrite + Unpin>(
+    cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
+    writer: &mut W,
+    state: &mut LoopState,
+    send: &impl Fn(SessionEvent),
+) -> Result<bool, SessionError> {
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    let mut wrote = false;
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(cmd) => {
+                if !apply_command(cmd, writer, state, send).await? {
+                    return Ok(false);
+                }
+                wrote = true;
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => return Ok(false),
+        }
+    }
+    if wrote {
+        writer.flush().await.map_err(SessionError::from_io)?;
+    }
+    Ok(true)
+}
+
+/// Write one command onto `writer` without flushing yet (caller batches flushes).
+/// Returns `Ok(false)` once the session should close.
+async fn apply_command<W: AsyncWrite + Unpin>(
     cmd: SessionCommand,
+    writer: &mut W,
+    state: &mut LoopState,
+    send: &impl Fn(SessionEvent),
 ) -> Result<bool, SessionError> {
     match cmd {
-        SessionCommand::Close => {
-            let _ = client.close().await;
-            Ok(false)
+        SessionCommand::Close => Ok(false),
+        SessionCommand::Pointer { x, y, buttons } => {
+            let wire_buttons = if state.apple_wire {
+                apple::pointer_buttons(buttons)
+            } else {
+                buttons
+            };
+            writer
+                .write_all(&rfb::pointer_event(x, y, wire_buttons))
+                .await
+                .map_err(SessionError::from_io)?;
+            Ok(true)
         }
-        SessionCommand::Input(ev) => {
-            client.input(ev).await?;
+        SessionCommand::Key { keysym, down } => {
+            writer
+                .write_all(&rfb::key_event(keysym, down))
+                .await
+                .map_err(SessionError::from_io)?;
+            Ok(true)
+        }
+        SessionCommand::CopyText(text) => {
+            if state.apple_enhanced {
+                let normalized = text.replace("\r\n", "\n");
+                match apple::clipboard_send_text(&normalized) {
+                    Ok(frame) => {
+                        state.last_apple_sent = Some(normalized);
+                        writer
+                            .write_all(&frame)
+                            .await
+                            .map_err(SessionError::from_io)?;
+                    }
+                    Err(error) => {
+                        tracing::warn!("Mac clipboard send failed: {error}");
+                        send(SessionEvent::Status(format!("Clipboard not sent: {error}")));
+                    }
+                }
+            } else {
+                match state.clipboard.encode_outgoing(&text) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            writer
+                                .write_all(&frame)
+                                .await
+                                .map_err(SessionError::from_io)?;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!("Clipboard send failed: {error}");
+                        send(SessionEvent::Status(format!("Clipboard not sent: {error}")));
+                    }
+                }
+            }
             Ok(true)
         }
     }
 }
 
-fn handle_event(
-    ev: VncEvent,
+/// Dispatch one server message after its message-type byte `kind`.
+/// Returns `Ok(false)` if a close command arrived mid-update.
+async fn handle_server_message<R, W>(
+    kind: u8,
+    reader: &mut R,
+    writer: &mut W,
     fb: &Arc<Mutex<Framebuffer>>,
+    cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
+    state: &mut LoopState,
     send: &impl Fn(SessionEvent),
-    announced: &mut bool,
-) {
-    let mut fb = fb.lock().expect("framebuffer lock");
-    match fb.apply(ev) {
-        Apply::Resized => {
-            if !*announced && fb.width > 0 {
-                *announced = true;
-                send(SessionEvent::Connected {
-                    width: fb.width,
-                    height: fb.height,
-                });
+) -> Result<bool, SessionError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    match kind {
+        // FramebufferUpdate
+        0 => {
+            let _pad = reader.read_u8().await.map_err(SessionError::from_io)?;
+            let nrects = reader.read_u16().await.map_err(SessionError::from_io)?;
+            let mut dirty = false;
+            let mut resized = None;
+            let mut generation = 0u64;
+
+            for i in 0..nrects {
+                if i > 0
+                    && i % INPUT_DRAIN_RECT_STRIDE == 0
+                    && !drain_commands(cmd_rx, writer, state, send).await?
+                {
+                    return Ok(false);
+                }
+                let mut hdr = [0u8; 12];
+                reader
+                    .read_exact(&mut hdr)
+                    .await
+                    .map_err(SessionError::from_io)?;
+                let rect = Rect {
+                    x: u16::from_be_bytes([hdr[0], hdr[1]]),
+                    y: u16::from_be_bytes([hdr[2], hdr[3]]),
+                    width: u16::from_be_bytes([hdr[4], hdr[5]]),
+                    height: u16::from_be_bytes([hdr[6], hdr[7]]),
+                };
+                let encoding = i32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+
+                let decoded = decode_rect(reader, rect, encoding, &mut state.decoder).await?;
+                let outcome = {
+                    let mut guard = fb.lock().expect("framebuffer lock");
+                    let outcome = decoded.apply(&mut guard);
+                    generation = guard.generation;
+                    outcome
+                };
+                match outcome {
+                    RectOutcome::Dirty => dirty = true,
+                    RectOutcome::Resized { width, height } => {
+                        state.fb_w = width;
+                        state.fb_h = height;
+                        resized = Some((width, height));
+                    }
+                    RectOutcome::Ignored => {}
+                }
             }
-            send(SessionEvent::FrameReady {
-                generation: fb.generation,
-            });
+
+            if let Some((width, height)) = resized {
+                if width > 0 && height > 0 {
+                    send(SessionEvent::Connected { width, height });
+                    send(SessionEvent::FrameReady { generation });
+                    writer
+                        .write_all(&rfb::framebuffer_update_request(false, width, height))
+                        .await
+                        .map_err(SessionError::from_io)?;
+                    writer.flush().await.map_err(SessionError::from_io)?;
+                    state.last_refresh = Instant::now();
+                    state.refresh_due = false;
+                }
+            } else {
+                if dirty {
+                    send(SessionEvent::FrameReady { generation });
+                }
+                state.refresh_due = true;
+            }
+            Ok(true)
         }
-        Apply::Dirty => send(SessionEvent::FrameReady {
-            generation: fb.generation,
-        }),
-        Apply::Clipboard(text) => send(SessionEvent::Clipboard(text)),
-        Apply::Bell => send(SessionEvent::Bell),
-        Apply::Error(e) => send(SessionEvent::Error(e)),
-        Apply::Ignored => {}
+        // SetColourMapEntries
+        1 => {
+            let _pad = reader.read_u8().await.map_err(SessionError::from_io)?;
+            let _first = reader.read_u16().await.map_err(SessionError::from_io)?;
+            let count = usize::from(reader.read_u16().await.map_err(SessionError::from_io)?);
+            rfb::skip_bytes(reader, count * 6).await?;
+            Ok(true)
+        }
+        // Bell
+        2 => {
+            send(SessionEvent::Bell);
+            Ok(true)
+        }
+        // ServerCutText (legacy or Extended Clipboard)
+        3 => {
+            match state.clipboard.read_server_cut_text(reader).await? {
+                InboundCut::Text(text) if !state.apple_enhanced => {
+                    send(SessionEvent::Clipboard(text));
+                }
+                InboundCut::Reply(bytes) if !state.apple_enhanced => {
+                    writer
+                        .write_all(&bytes)
+                        .await
+                        .map_err(SessionError::from_io)?;
+                    writer.flush().await.map_err(SessionError::from_io)?;
+                }
+                _ => {}
+            }
+            Ok(true)
+        }
+        // Apple MiscStatus
+        apple::SERVER_MISC_STATUS if state.apple_wire => {
+            match apple::read_misc_status(reader).await? {
+                MiscStatus::PasteboardChanged if state.apple_enhanced => {
+                    writer
+                        .write_all(&apple::clipboard_fetch())
+                        .await
+                        .map_err(SessionError::from_io)?;
+                    writer.flush().await.map_err(SessionError::from_io)?;
+                }
+                MiscStatus::PasteboardDataNeeded if state.apple_enhanced => {
+                    if let Some(text) = &state.last_apple_sent
+                        && let Ok(frame) = apple::clipboard_send_text(text)
+                    {
+                        writer
+                            .write_all(&frame)
+                            .await
+                            .map_err(SessionError::from_io)?;
+                        writer.flush().await.map_err(SessionError::from_io)?;
+                    }
+                }
+                MiscStatus::SessionChanged
+                    if state.apple_enhanced && state.fb_w > 0 && state.fb_h > 0 =>
+                {
+                    writer
+                        .write_all(&rfb::framebuffer_update_request(
+                            false, state.fb_w, state.fb_h,
+                        ))
+                        .await
+                        .map_err(SessionError::from_io)?;
+                    writer.flush().await.map_err(SessionError::from_io)?;
+                    state.last_refresh = Instant::now();
+                    state.refresh_due = false;
+                }
+                _ => {}
+            }
+            Ok(true)
+        }
+        // Apple ClipboardSend
+        apple::SERVER_CLIPBOARD_SEND if state.apple_wire => {
+            if let Some(text) = apple::read_clipboard(reader).await?
+                && state.apple_enhanced
+            {
+                let normalized = text.replace("\r\n", "\n");
+                if state.last_apple_sent.as_deref() != Some(normalized.as_str()) {
+                    state.last_apple_sent = None;
+                    send(SessionEvent::Clipboard(normalized));
+                }
+            }
+            Ok(true)
+        }
+        other if state.apple_wire && apple::skip_aux_message(other, reader).await? => Ok(true),
+        other => Err(SessionError::Vnc(format!(
+            "unexpected RFB server message 0x{other:02x}"
+        ))),
     }
 }
 
@@ -507,6 +898,7 @@ mod transport_tests {
         );
         assert!(choose_transport(EncryptionMode::Off, &[19], false).is_err());
     }
+
     #[test]
     fn apple_security_offer_selects_ard_without_weakening_required_tls() {
         let types = [30, 33, 36, 35];

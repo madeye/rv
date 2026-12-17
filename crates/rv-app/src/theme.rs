@@ -56,6 +56,14 @@ pub fn sidebar(cx: &App) -> Hsla {
     cx.theme().sidebar
 }
 
+pub fn title_bar(cx: &App) -> Hsla {
+    cx.theme().title_bar
+}
+
+pub fn title_bar_border(cx: &App) -> Hsla {
+    cx.theme().title_bar_border
+}
+
 /// Background of a selected list row or card.
 pub fn selected(cx: &App) -> Hsla {
     cx.theme().accent

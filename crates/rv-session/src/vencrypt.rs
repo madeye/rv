@@ -1,7 +1,5 @@
-//! RFB security negotiation: the version exchange, VeNCrypt (security type
-//! 19) with TLS, and a stream wrapper that replays a synthetic RFB 3.8
-//! greeting so `vnc-rs` can finish authentication on whatever transport we
-//! ended up with.
+//! RFB security negotiation, VeNCrypt (security type 19) with TLS, and the
+//! unified RFB transport stream.
 //!
 //! Two TLS stacks are involved on purpose. The `X509*` subtypes carry a
 //! certificate and go through rustls with the WebPKI roots. The plain `TLS*`
@@ -21,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::SessionError;
+use crate::rfb;
 
 pub const SEC_NONE: u8 = 1;
 pub const SEC_VNC_AUTH: u8 = 2;
@@ -31,21 +30,10 @@ const TLS_VNC: u32 = 258;
 const X509_NONE: u32 = 260;
 const X509_VNC: u32 = 261;
 
-const RFB_VERSION: &[u8; 12] = b"RFB 003.008\n";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VencryptAuth {
     None,
     Vnc,
-}
-
-impl VencryptAuth {
-    fn security_type(self) -> u8 {
-        match self {
-            Self::None => SEC_NONE,
-            Self::Vnc => SEC_VNC_AUTH,
-        }
-    }
 }
 
 /// Human-readable name of an RFB security type, for error messages.
@@ -63,199 +51,136 @@ pub fn security_type_name(t: u8) -> String {
     }
 }
 
-/// Do the RFB version exchange and return the server's security type list.
-pub async fn read_security_types(stream: &mut TcpStream) -> Result<Vec<u8>, SessionError> {
+/// Read the server's 12-byte RFB protocol greeting.
+pub async fn read_banner(stream: &mut TcpStream) -> Result<[u8; 12], SessionError> {
     let mut version = [0u8; 12];
-    stream.read_exact(&mut version).await?;
+    stream
+        .read_exact(&mut version)
+        .await
+        .map_err(SessionError::from_io)?;
     if !version.starts_with(b"RFB ") {
         return Err(SessionError::msg("not an RFB server"));
     }
-    stream.write_all(RFB_VERSION).await?;
+    Ok(version)
+}
 
-    let count = stream.read_u8().await?;
+/// Send the client's RFB version reply and read the server's security type list.
+pub async fn exchange_version_and_read_types(
+    stream: &mut TcpStream,
+    client_version: &[u8; 12],
+) -> Result<Vec<u8>, SessionError> {
+    stream
+        .write_all(client_version)
+        .await
+        .map_err(SessionError::from_io)?;
+    stream.flush().await.map_err(SessionError::from_io)?;
+
+    let count = stream.read_u8().await.map_err(SessionError::from_io)?;
     if count == 0 {
-        let reason_len = stream.read_u32().await.unwrap_or(0);
-        let mut reason = vec![0u8; reason_len.min(4096) as usize];
-        let _ = stream.read_exact(&mut reason).await;
-        return Err(SessionError::msg(
-            String::from_utf8_lossy(&reason).into_owned(),
-        ));
+        let reason = rfb::read_reason(stream).await.unwrap_or_default();
+        return Err(SessionError::msg(if reason.is_empty() {
+            "server refused the connection".into()
+        } else {
+            reason
+        }));
     }
     let mut types = vec![0u8; count as usize];
-    stream.read_exact(&mut types).await?;
+    stream
+        .read_exact(&mut types)
+        .await
+        .map_err(SessionError::from_io)?;
     Ok(types)
 }
 
-enum Transport {
+/// Underlying RFB transport after security negotiation.
+pub enum RfbTransport {
     Plain(TcpStream),
     Verified(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     Anonymous(Box<tokio_openssl::SslStream<TcpStream>>),
 }
 
-/// Stream handed to `vnc-rs`.
-///
-/// The connector insists on running the version exchange and reading the
-/// security list itself, but by the time we know which transport to use we
-/// have already done that on the raw socket. So this replays a greeting
-/// matching the real negotiation and swallows the client's version reply
-/// (plus its type choice when VeNCrypt or ARD already consumed that step).
-pub struct RfbStream {
-    inner: Transport,
-    prefix: Vec<u8>,
-    prefix_off: usize,
-    swallow_write: usize,
-    /// A write left bytes in the TLS BIO that still owe a flush to the socket.
-    flush_pending: bool,
-}
-
-impl RfbStream {
-    /// No encryption: replay the server's real list; the client's choice
-    /// byte is forwarded to the server, which is still waiting for it.
-    pub fn plain(stream: TcpStream, types: &[u8]) -> Self {
-        Self {
-            inner: Transport::Plain(stream),
-            prefix: greeting(types),
-            prefix_off: 0,
-            swallow_write: RFB_VERSION.len(),
-            flush_pending: false,
-        }
-    }
-
-    /// ARD has already checked the real SecurityResult. Replay success only
-    /// after that check: vnc-rs does not validate the result for None auth.
-    pub(crate) fn authenticated(stream: TcpStream) -> Self {
-        let mut result = Self::negotiated(Transport::Plain(stream), VencryptAuth::None);
-        result.prefix.extend_from_slice(&0u32.to_be_bytes());
-        result
-    }
-
-    fn negotiated(inner: Transport, auth: VencryptAuth) -> Self {
-        Self {
-            inner,
-            prefix: greeting(&[auth.security_type()]),
-            prefix_off: 0,
-            // Version reply + the type choice: the server already knows.
-            swallow_write: RFB_VERSION.len() + 1,
-            flush_pending: false,
-        }
-    }
-
-    fn poll_inner_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.inner {
-            Transport::Plain(s) => Pin::new(s).poll_flush(cx),
-            Transport::Verified(s) => Pin::new(s.as_mut()).poll_flush(cx),
-            Transport::Anonymous(s) => Pin::new(s.as_mut()).poll_flush(cx),
-        }
-    }
-}
-
-fn greeting(types: &[u8]) -> Vec<u8> {
-    let mut g = RFB_VERSION.to_vec();
-    g.push(types.len() as u8);
-    g.extend_from_slice(types);
-    g
-}
-
-impl AsyncRead for RfbStream {
+impl AsyncRead for RfbTransport {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.prefix_off < self.prefix.len() {
-            let rest = &self.prefix[self.prefix_off..];
-            let n = rest.len().min(buf.remaining());
-            buf.put_slice(&rest[..n]);
-            self.prefix_off += n;
-            return Poll::Ready(Ok(()));
-        }
-        // Drain any write left unflushed. vnc-rs polls for frames every tick,
-        // so this guarantees a queued input record reaches the socket even
-        // though vnc-rs itself never flushes.
-        if self.flush_pending && self.poll_inner_flush(cx).is_ready() {
-            self.flush_pending = false;
-        }
-        match &mut self.inner {
-            Transport::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Transport::Verified(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
-            Transport::Anonymous(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Verified(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Anonymous(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
 
-impl AsyncWrite for RfbStream {
+impl AsyncWrite for RfbTransport {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.swallow_write > 0 {
-            let n = buf.len().min(self.swallow_write);
-            self.swallow_write -= n;
-            return Poll::Ready(Ok(n));
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Verified(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Anonymous(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
-        let n = match &mut self.inner {
-            Transport::Plain(s) => std::task::ready!(Pin::new(s).poll_write(cx, buf)),
-            Transport::Verified(s) => std::task::ready!(Pin::new(s.as_mut()).poll_write(cx, buf)),
-            Transport::Anonymous(s) => std::task::ready!(Pin::new(s.as_mut()).poll_write(cx, buf)),
-        }?;
-        // Push the bytes to the socket now. vnc-rs writes control messages
-        // (key, pointer) without ever flushing, and a TLS stream buffers them
-        // in its BIO otherwise — so the remote never sees the input. If the
-        // flush cannot finish yet, the next poll_read completes it.
-        self.flush_pending = self.poll_inner_flush(cx).is_pending();
-        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.inner {
-            Transport::Plain(s) => Pin::new(s).poll_flush(cx),
-            Transport::Verified(s) => Pin::new(s.as_mut()).poll_flush(cx),
-            Transport::Anonymous(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Verified(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Anonymous(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.inner {
-            Transport::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Transport::Verified(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-            Transport::Anonymous(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Verified(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Anonymous(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
 
-// vnc-rs requires `Sync` on the stream type although it never shares it
-// across threads: the stream is moved into one task and driven from there.
-// Every transport is `Send`; the wrapper's replay state is plain data.
-unsafe impl Sync for RfbStream {}
-
 /// Run the VeNCrypt sub-handshake on a socket whose security list offered
-/// type 19, then bring up TLS. Returns a stream ready for `vnc-rs` to
-/// perform None / VncAuth on.
-pub async fn handshake(mut stream: TcpStream, host: &str) -> Result<RfbStream, SessionError> {
-    stream.write_u8(VENCRYPT_SECURITY_TYPE).await?;
+/// type 19, bring up TLS, and return the encrypted transport plus the inner
+/// auth method (`None` or `Vnc`).
+pub async fn handshake(
+    mut stream: TcpStream,
+    host: &str,
+) -> Result<(RfbTransport, VencryptAuth), SessionError> {
+    stream
+        .write_u8(VENCRYPT_SECURITY_TYPE)
+        .await
+        .map_err(SessionError::from_io)?;
+    stream.flush().await.map_err(SessionError::from_io)?;
 
-    let major = stream.read_u8().await?;
-    let minor = stream.read_u8().await?;
+    let major = stream.read_u8().await.map_err(SessionError::from_io)?;
+    let minor = stream.read_u8().await.map_err(SessionError::from_io)?;
     if major != 0 || minor < 2 {
         return Err(SessionError::msg(format!(
             "unsupported VeNCrypt version {major}.{minor}"
         )));
     }
-    stream.write_all(&[0, 2]).await?;
+    stream
+        .write_all(&[0, 2])
+        .await
+        .map_err(SessionError::from_io)?;
+    stream.flush().await.map_err(SessionError::from_io)?;
 
-    let version_ok = stream.read_u8().await?;
+    let version_ok = stream.read_u8().await.map_err(SessionError::from_io)?;
     if version_ok != 0 {
         return Err(SessionError::msg("server rejected VeNCrypt 0.2"));
     }
 
-    let n = stream.read_u8().await?;
+    let n = stream.read_u8().await.map_err(SessionError::from_io)?;
     if n == 0 {
         return Err(SessionError::msg("server offered no VeNCrypt subtypes"));
     }
     let mut subtypes = Vec::with_capacity(n as usize);
     for _ in 0..n {
-        subtypes.push(stream.read_u32().await?);
+        subtypes.push(stream.read_u32().await.map_err(SessionError::from_io)?);
     }
 
     let (chosen, auth, x509) = pick_subtype(&subtypes).ok_or_else(|| {
@@ -264,8 +189,12 @@ pub async fn handshake(mut stream: TcpStream, host: &str) -> Result<RfbStream, S
         ))
     })?;
 
-    stream.write_u32(chosen).await?;
-    let accept = stream.read_u8().await?;
+    stream
+        .write_u32(chosen)
+        .await
+        .map_err(SessionError::from_io)?;
+    stream.flush().await.map_err(SessionError::from_io)?;
+    let accept = stream.read_u8().await.map_err(SessionError::from_io)?;
     if accept != 1 {
         return Err(SessionError::msg(
             "server rejected the chosen VeNCrypt subtype",
@@ -273,11 +202,11 @@ pub async fn handshake(mut stream: TcpStream, host: &str) -> Result<RfbStream, S
     }
 
     let transport = if x509 {
-        Transport::Verified(Box::new(verified_tls(stream, host).await?))
+        RfbTransport::Verified(Box::new(verified_tls(stream, host).await?))
     } else {
-        Transport::Anonymous(Box::new(anonymous_tls(stream).await?))
+        RfbTransport::Anonymous(Box::new(anonymous_tls(stream).await?))
     };
-    Ok(RfbStream::negotiated(transport, auth))
+    Ok((transport, auth))
 }
 
 /// Choose the VeNCrypt subtype: keep VncAuth over None, and prefer a
@@ -350,15 +279,6 @@ mod tests {
         let (id, auth, x509) = pick_subtype(&[TLS_NONE, TLS_VNC]).unwrap();
         assert_eq!((id, auth, x509), (TLS_VNC, VencryptAuth::Vnc, false));
         assert!(pick_subtype(&[999]).is_none());
-    }
-
-    #[test]
-    fn greeting_replays_rfb_38_security_list() {
-        assert_eq!(greeting(&[2]), b"RFB 003.008\n\x01\x02".to_vec());
-        assert_eq!(
-            greeting(&[1, 2, 19]),
-            b"RFB 003.008\n\x03\x01\x02\x13".to_vec()
-        );
     }
 
     #[test]

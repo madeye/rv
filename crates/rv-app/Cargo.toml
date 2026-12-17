@@ -21,22 +21,41 @@ image.workspace = true
 smallvec.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-gpui = { git = "https://github.com/zed-industries/zed" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-component" }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component" }
+# GPUI Kit 0.13 builds on the published `gpui-pre` snapshot, not the
+# separate `gpui` 0.3.0 crate. Mixing them gives two incompatible `gpui` types.
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
+gpui-component = "0.13"
+gpui-kit-assets = "0.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSCursor", "NSImage"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
+
+# Same `windows` major as gpui-pre-windows, so Cargo unifies one copy.
+[target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+ico = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+winresource = "0.1"
 
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
 rv-session = { workspace = true, features = ["test-support"] }
 tempfile = "3"
-vnc.workspace = true
 
 [package.metadata.bundle]
 name = "RV"

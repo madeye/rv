@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -15,10 +16,14 @@ use gpui_component::{
 use image::{ImageBuffer, Rgba};
 use smallvec::SmallVec;
 
-use rv_core::{CAD_KEYSYMS, ConnectRequest, Keyboard, ScaleMode, XK_ALT_L, XK_CONTROL_L};
+use rv_core::{
+    CAD_KEYSYMS, ConnectRequest, Keyboard, ScaleMode, XK_ALT_L, XK_CONTROL_L, ime_should_take_key,
+    keystrokes_for_text,
+};
 use rv_session::{SessionEvent, SessionHandle};
 
 use crate::actions::*;
+use crate::app::AddressBookApp;
 use crate::theme;
 
 pub struct SessionOptions {
@@ -28,6 +33,10 @@ pub struct SessionOptions {
     pub hide_shots: bool,
     pub thumb_path: Option<PathBuf>,
 }
+
+/// Delay between pushing local clipboard text to the remote and injecting the
+/// paste shortcut so macOS `pboard` / Extended Clipboard commits first.
+const PASTE_AFTER_CLIPBOARD_SYNC: Duration = Duration::from_millis(100);
 
 /// Pixels of scroll per RFB wheel click. One notch of a mouse wheel is one
 /// line, which GPUI reports as this many pixels; trackpads accumulate.
@@ -41,7 +50,83 @@ const BTN_WHEEL_DOWN: u8 = 16;
 const BTN_WHEEL_LEFT: u8 = 32;
 const BTN_WHEEL_RIGHT: u8 = 64;
 
-pub fn open(req: ConnectRequest, title: String, session: SessionOptions, cx: &mut App) {
+pub(crate) enum OpenResult {
+    Started,
+    AlreadyOpen,
+    AlreadyConnecting,
+    Reconnecting,
+}
+
+impl OpenResult {
+    pub(crate) fn status(&self, title: &str) -> String {
+        match self {
+            Self::Started => format!("Connecting to {title}…"),
+            Self::AlreadyOpen => format!("{title} is already open"),
+            Self::AlreadyConnecting => format!("Already connecting to {title}…"),
+            Self::Reconnecting => format!("Reconnecting to {title}…"),
+        }
+    }
+}
+
+/// Bring forward a live session that is already open or opening for this host
+/// and port.
+///
+/// Returns `None` when there is no live window, including an ended session
+/// window so the caller reloads the latest credentials and settings before
+/// reconnecting it through [`open`].
+pub(crate) fn activate_existing(host: &str, port: u16, cx: &mut App) -> Option<OpenResult> {
+    let key = SessionKey::new(host, port);
+    let slot = SESSIONS.with(|slots| slots.borrow().get(&key).cloned())?;
+    let Some(window) = slot.window else {
+        return Some(OpenResult::AlreadyConnecting);
+    };
+    if slot
+        .view
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .is_some_and(|view| view.read(cx).phase == Phase::Ended)
+    {
+        return None;
+    }
+    match window.update(cx, |_, window, _| window.activate_window()) {
+        Ok(()) => Some(OpenResult::AlreadyOpen),
+        Err(_) => {
+            release(&key, slot.id);
+            None
+        }
+    }
+}
+
+pub fn open(
+    req: ConnectRequest,
+    title: String,
+    session: SessionOptions,
+    book: Entity<AddressBookApp>,
+    cx: &mut App,
+) -> OpenResult {
+    let key = SessionKey::new(&req.host, req.port);
+    if let Some(slot) = SESSIONS.with(|slots| slots.borrow().get(&key).cloned()) {
+        let Some(window) = slot.window else {
+            return OpenResult::AlreadyConnecting;
+        };
+        if window
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+        {
+            if let Some(view) = slot.view.as_ref().and_then(WeakEntity::upgrade)
+                && view.read(cx).phase == Phase::Ended
+            {
+                view.update(cx, |view, cx| view.reconnect_with(req, title, session, cx));
+                return OpenResult::Reconnecting;
+            }
+            return OpenResult::AlreadyOpen;
+        }
+        // The window is already gone; clear the stale record before reserving
+        // a new slot.
+        release(&key, slot.id);
+    }
+
+    let slot_id = reserve_slot(&key);
     // Open after the current window update finishes. Nesting `open_window`
     // inside another window's constructor tears the session window down.
     cx.spawn(async move |cx| {
@@ -56,12 +141,128 @@ pub fn open(req: ConnectRequest, title: String, session: SessionOptions, cx: &mu
             appears_transparent: true,
             traffic_light_position: Some(point(px(9.), px(9.))),
         });
-        let _ = cx.open_window(window_options, move |window, cx| {
-            let view = cx.new(|cx| SessionView::new(req, title, session, window, cx));
-            cx.new(|cx| gpui_component::Root::new(view, window, cx))
-        });
+        // `open_window` returns a task. Dropping it before it runs cancels the
+        // request, so the address book stays on "Connecting to…" forever.
+        let opened = cx
+            .open_window(window_options, move |window, cx| {
+                let view = cx.new(|cx| SessionView::new(req, title, session, slot_id, window, cx));
+                cx.new(|cx| gpui_component::Root::new(view, window, cx))
+            })
+            .await;
+        match opened {
+            Ok(handle) => publish(&key, slot_id, handle.into()),
+            Err(error) => {
+                release(&key, slot_id);
+                tracing::error!("failed to open session window: {error:#}");
+                book.update(cx, |app, cx| {
+                    app.set_status(format!("Failed to open the session window: {error:#}"), cx);
+                });
+            }
+        }
     })
     .detach();
+    OpenResult::Started
+}
+
+/// One remote machine: a canonical host plus the RFB port.
+///
+/// Loopback spellings are the same machine. Other names are not resolved to
+/// IP addresses: that lookup can block the UI thread, and a name is not
+/// always the address the user typed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SessionKey {
+    host: String,
+    port: u16,
+}
+
+impl SessionKey {
+    fn new(host: &str, port: u16) -> Self {
+        Self {
+            host: canonical_host(host),
+            port,
+        }
+    }
+}
+
+fn canonical_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    match host.as_str() {
+        "localhost" | "127.0.0.1" | "::1" | "0:0:0:0:0:0:0:1" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[derive(Clone)]
+struct Slot {
+    id: u64,
+    /// `None` until the window exists. A second click during that gap must
+    /// not start another connection to the same machine.
+    window: Option<AnyWindowHandle>,
+    /// Weak so closing the OS window drops `SessionView` (and releases the
+    /// slot, disconnects the RFB worker, and stops the 16 ms pump timer).
+    view: Option<WeakEntity<SessionView>>,
+}
+
+thread_local! {
+    static SESSIONS: RefCell<HashMap<SessionKey, Slot>> = RefCell::new(HashMap::new());
+    static NEXT_SLOT: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_slot() -> u64 {
+    NEXT_SLOT.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1).max(1));
+        id
+    })
+}
+
+fn reserve_slot(key: &SessionKey) -> u64 {
+    let id = next_slot();
+    SESSIONS.with(|slots| {
+        slots.borrow_mut().insert(
+            key.clone(),
+            Slot {
+                id,
+                window: None,
+                view: None,
+            },
+        );
+    });
+    id
+}
+
+fn publish(key: &SessionKey, id: u64, window: AnyWindowHandle) {
+    SESSIONS.with(|slots| {
+        if let Some(slot) = slots.borrow_mut().get_mut(key)
+            && slot.id == id
+        {
+            slot.window = Some(window);
+        }
+    });
+}
+
+fn attach_view(key: &SessionKey, id: u64, view: WeakEntity<SessionView>) {
+    SESSIONS.with(|slots| {
+        if let Some(slot) = slots.borrow_mut().get_mut(key)
+            && slot.id == id
+        {
+            slot.view = Some(view);
+        }
+    });
+}
+
+fn release(key: &SessionKey, id: u64) {
+    SESSIONS.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        if slots.get(key).is_some_and(|slot| slot.id == id) {
+            slots.remove(key);
+        }
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +275,10 @@ enum Phase {
 
 pub struct SessionView {
     req: ConnectRequest,
+    session_key: SessionKey,
+    /// `0` is an untracked view (offscreen tests). A real window removes only
+    /// its own slot, so a closed view cannot clear a newer session.
+    slot_id: u64,
     handle: SessionHandle,
     title: SharedString,
     status: SharedString,
@@ -84,6 +289,9 @@ pub struct SessionView {
     menu_key: String,
     hide_shots: bool,
     thumb_path: Option<PathBuf>,
+    /// Remote server identified itself as macOS Screen Sharing (`RFB 003.889`),
+    /// so Copy/Paste shortcuts use Cmd (`XK_SUPER_L`) instead of Ctrl.
+    remote_apple: bool,
     show_menu: bool,
     info_open: bool,
     buttons: u8,
@@ -97,6 +305,9 @@ pub struct SessionView {
     /// in by a probe element so pointer mapping never guesses chrome sizes.
     image_box: Rc<Cell<Bounds<Pixels>>>,
     keys: Keyboard,
+    /// Marked text the input method has not committed. Absent means the next
+    /// key is not part of a composition.
+    ime_marked: Option<String>,
     focus: FocusHandle,
     canvas_hovered: bool,
     pointer_in_window: bool,
@@ -109,11 +320,12 @@ impl SessionView {
         req: ConnectRequest,
         title: String,
         options: SessionOptions,
+        slot_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let handle = SessionHandle::spawn(req.clone());
-        Self::with_handle(req, title, options, handle, window, cx)
+        Self::with_handle(req, title, options, handle, slot_id, window, cx)
     }
 
     fn with_handle(
@@ -121,6 +333,7 @@ impl SessionView {
         title: String,
         options: SessionOptions,
         handle: SessionHandle,
+        slot_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -150,8 +363,14 @@ impl SessionView {
         })
         .detach();
 
+        let session_key = SessionKey::new(&req.host, req.port);
+        if slot_id != 0 {
+            attach_view(&session_key, slot_id, cx.entity().downgrade());
+        }
         Self {
             req,
+            session_key,
+            slot_id,
             handle,
             title: title.into(),
             status: "Connecting…".into(),
@@ -162,6 +381,7 @@ impl SessionView {
             menu_key,
             hide_shots,
             thumb_path,
+            remote_apple: false,
             show_menu: false,
             info_open: false,
             buttons: 0,
@@ -173,6 +393,7 @@ impl SessionView {
             error: None,
             image_box: Rc::new(Cell::new(Bounds::default())),
             keys: Keyboard::new(),
+            ime_marked: None,
             focus,
             canvas_hovered: false,
             pointer_in_window: true,
@@ -182,6 +403,10 @@ impl SessionView {
     }
 
     fn update_local_cursor(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        // A composition cannot survive losing the element or the window.
+        if !self.focus.is_focused(window) || !window.is_window_active() {
+            self.ime_marked = None;
+        }
         // The server paints its pointer into the framebuffer. Only hide ours
         // over the live picture; letterboxing and local controls keep a cursor.
         let hidden = self.phase == Phase::Connected
@@ -215,6 +440,7 @@ impl SessionView {
             changed = true;
             match ev {
                 SessionEvent::Status(s) => self.status = s.into(),
+                SessionEvent::RemoteApple => self.remote_apple = true,
                 SessionEvent::Connected { width, height } => {
                     self.fb_w = width;
                     self.fb_h = height;
@@ -233,6 +459,7 @@ impl SessionView {
                     self.status = e.into();
                 }
                 SessionEvent::Disconnected => {
+                    self.ime_marked = None;
                     self.local_cursor.set_hidden(false);
                     if self.error.is_none() {
                         self.status = "Disconnected".into();
@@ -329,7 +556,7 @@ impl SessionView {
         self.pointer_at(position);
     }
 
-    fn wheel(&mut self, ev: &ScrollWheelEvent) {
+    fn wheel(&mut self, ev: &ScrollEvent) {
         let delta = ev.delta.pixel_delta(px(WHEEL_STEP));
         self.wheel_accum.x += f32::from(delta.x);
         self.wheel_accum.y += f32::from(delta.y);
@@ -375,26 +602,70 @@ impl SessionView {
         self.send_keys([(keysym, true), (keysym, false)]);
     }
 
-    fn send_cad(&mut self) {
-        let down = CAD_KEYSYMS.iter().map(|k| (*k, true));
-        let up = CAD_KEYSYMS.iter().rev().map(|k| (*k, false));
+    fn send_chord(&mut self, keysyms: &[u32]) {
+        let down = keysyms.iter().map(|k| (*k, true));
+        let up = keysyms.iter().rev().map(|k| (*k, false));
         self.send_keys(down.chain(up));
+    }
+
+    fn send_cad(&mut self) {
+        self.send_chord(&CAD_KEYSYMS);
+    }
+
+    fn remote_copy_paste_modifier(&self) -> (u32, &'static str) {
+        if self.remote_apple {
+            (rv_core::XK_SUPER_L, "⌘")
+        } else {
+            (XK_CONTROL_L, "Ctrl+")
+        }
+    }
+
+    fn send_remote_copy(&mut self) {
+        if self.view_only() || self.phase != Phase::Connected {
+            return;
+        }
+        let (modifier, label) = self.remote_copy_paste_modifier();
+        self.send_chord(&[modifier, u32::from(b'c')]);
+        self.status = format!("Sent {label}C").into();
+    }
+
+    fn send_remote_paste(&mut self, cx: &mut Context<Self>) {
+        if self.view_only() || self.phase != Phase::Connected {
+            return;
+        }
+        let (modifier, label) = self.remote_copy_paste_modifier();
+        if let Some(text) = clipboard_text(cx) {
+            self.handle.copy_text(text);
+            self.status = format!("Pasting ({label}V)…").into();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(PASTE_AFTER_CLIPBOARD_SYNC)
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if !this.view_only() && this.phase == Phase::Connected {
+                        this.send_chord(&[modifier, u32::from(b'v')]);
+                        this.status = format!("Sent {label}V").into();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.send_chord(&[modifier, u32::from(b'v')]);
+            self.status = format!("Sent {label}V").into();
+        }
     }
 
     fn send_clipboard(&mut self, cx: &App) {
         if self.view_only() || self.phase != Phase::Connected {
             return;
         }
-        if let Some(item) = cx.read_from_clipboard()
-            && let Some(text) = item.text()
-        {
-            if text.chars().any(|c| c as u32 > 255) {
-                self.status = "Clipboard not sent: RFB carries Latin-1 text only".into();
-                return;
-            }
-            self.handle.copy_text(text);
-            self.status = "Clipboard sent".into();
-        }
+        let Some(text) = clipboard_text(cx) else {
+            self.status = "Clipboard is empty".into();
+            return;
+        };
+        self.handle.copy_text(text);
+        self.status = "Clipboard sent".into();
     }
 
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -419,15 +690,32 @@ impl SessionView {
         cx.notify();
     }
 
+    fn reconnect_with(
+        &mut self,
+        req: ConnectRequest,
+        title: String,
+        options: SessionOptions,
+        cx: &mut Context<Self>,
+    ) {
+        self.req = req;
+        self.title = title.into();
+        self.menu_key = options.menu_key;
+        self.hide_shots = options.hide_shots;
+        self.thumb_path = options.thumb_path;
+        self.reconnect(cx);
+    }
+
     fn reconnect(&mut self, cx: &mut Context<Self>) {
         self.local_cursor.set_hidden(false);
         self.handle = SessionHandle::spawn(self.req.clone());
         self.phase = Phase::Connecting;
+        self.remote_apple = false;
         self.error = None;
         self.status = "Connecting…".into();
         self.buttons = 0;
         self.last_generation = 0;
         self.keys = Keyboard::new();
+        self.ime_marked = None;
         if let Some(old) = self.render_image.take() {
             cx.drop_image(old, None);
         }
@@ -463,6 +751,9 @@ impl SessionView {
             self.show_menu = false;
             cx.notify();
             self.consume_key(window, cx);
+            return;
+        }
+        if self.yield_key_to_ime(event, window) {
             return;
         }
         let mods = event.keystroke.modifiers;
@@ -506,6 +797,7 @@ impl SessionView {
 
     fn render_toolbar(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.phase == Phase::Connected && !self.view_only();
+        let (_, mod_label) = self.remote_copy_paste_modifier();
         h_flex()
             .h(theme::toolbar_height())
             .w_full()
@@ -526,9 +818,10 @@ impl SessionView {
                 } else {
                     "Pin toolbar"
                 },
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.pin_toolbar = !this.pin_toolbar;
                     this.toolbar_open = this.pin_toolbar;
+                    this.focus.focus(window, cx);
                     cx.notify();
                 }),
             ))
@@ -545,18 +838,23 @@ impl SessionView {
                 } else {
                     "Full screen (⇧⌘F)"
                 },
-                cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_fullscreen(window, cx);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(
                 Button::new("scale")
+                    .tab_stop(false)
                     .ghost()
                     .text_color(theme::toolbar_fg())
                     .icon(IconName::ResizeCorner)
                     .label(self.scale.label())
                     .tooltip("Scaling: click to cycle")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         let next = this.scale.cycle();
                         this.set_scale(next, cx);
+                        this.focus.focus(window, cx);
                     })),
             )
             .child(toolbar_sep())
@@ -565,8 +863,9 @@ impl SessionView {
                     "cad",
                     IconName::SquareTerminal,
                     "Send Ctrl+Alt+Del",
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         this.send_cad();
+                        this.focus.focus(window, cx);
                         cx.notify();
                     }),
                 )
@@ -574,39 +873,87 @@ impl SessionView {
             )
             .child(key_chip(
                 "Ctrl",
-                cx.listener(|this, _, _, _| this.tap_key(XK_CONTROL_L)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(XK_CONTROL_L);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Alt",
-                cx.listener(|this, _, _, _| this.tap_key(XK_ALT_L)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(XK_ALT_L);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Win",
-                cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_SUPER_L)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(rv_core::XK_SUPER_L);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Tab",
-                cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_TAB)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(rv_core::XK_TAB);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Esc",
-                cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_ESCAPE)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(rv_core::XK_ESCAPE);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Caps",
-                cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_CAPS_LOCK)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(rv_core::XK_CAPS_LOCK);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(toolbar_sep())
             .child(
                 tool_btn(
-                    "clip",
-                    IconName::Copy,
-                    "Send clipboard to remote",
-                    cx.listener(|this, _, _, cx| {
-                        this.send_clipboard(cx);
+                    "copy",
+                    gpui_kit_assets::IconName::ClipboardCopy,
+                    format!("Copy on remote ({mod_label}C)"),
+                    cx.listener(|this, _, window, cx| {
+                        this.send_remote_copy();
+                        this.focus.focus(window, cx);
                         cx.notify();
                     }),
                 )
+                .debug_selector(|| "remote-copy".into())
+                .disabled(!live),
+            )
+            .child(
+                tool_btn(
+                    "paste",
+                    gpui_kit_assets::IconName::ClipboardPaste,
+                    format!("Paste on remote ({mod_label}V)"),
+                    cx.listener(|this, _, window, cx| {
+                        this.send_remote_paste(cx);
+                        this.focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                )
+                .debug_selector(|| "remote-paste".into())
+                .disabled(!live),
+            )
+            .child(
+                tool_btn(
+                    "clip",
+                    gpui_kit_assets::IconName::Clipboard,
+                    "Send clipboard to remote",
+                    cx.listener(|this, _, window, cx| {
+                        this.send_clipboard(cx);
+                        this.focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                )
+                .debug_selector(|| "send-clipboard".into())
                 .disabled(!live),
             )
             .child(div().flex_1())
@@ -620,18 +967,21 @@ impl SessionView {
             )
             .child(
                 Button::new("info")
+                    .tab_stop(false)
                     .ghost()
                     .text_color(theme::toolbar_fg())
                     .icon(IconName::Info)
                     .selected(self.info_open)
                     .tooltip("Connection info")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.info_open = !this.info_open;
+                        this.focus.focus(window, cx);
                         cx.notify();
                     })),
             )
             .child(
                 Button::new("disc")
+                    .tab_stop(false)
                     .ghost()
                     .icon(IconName::WindowClose)
                     .text_color(theme::danger(cx))
@@ -691,6 +1041,7 @@ impl SessionView {
     fn render_menu(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.phase == Phase::Connected && !self.view_only();
         let scale = self.scale;
+        let (_, mod_label) = self.remote_copy_paste_modifier();
         div()
             .absolute()
             .top_3()
@@ -762,6 +1113,7 @@ impl SessionView {
                             .children([ScaleMode::Fit, ScaleMode::Actual, ScaleMode::Stretch].map(
                                 |mode| {
                                     Button::new(SharedString::from(format!("m-scale-{mode:?}")))
+                                        .tab_stop(false)
                                         .xsmall()
                                         .when(scale == mode, |b| b.primary())
                                         .when(scale != mode, |b| {
@@ -789,12 +1141,41 @@ impl SessionView {
                     )
                     .child(
                         menu_item(
+                            "m-copy",
+                            gpui_kit_assets::IconName::ClipboardCopy,
+                            format!("Copy ({mod_label}C)"),
+                            cx.listener(|this, _, window, cx| {
+                                this.show_menu = false;
+                                this.send_remote_copy();
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .disabled(!live),
+                    )
+                    .child(
+                        menu_item(
+                            "m-paste",
+                            gpui_kit_assets::IconName::ClipboardPaste,
+                            format!("Paste ({mod_label}V)"),
+                            cx.listener(|this, _, window, cx| {
+                                this.show_menu = false;
+                                this.send_remote_paste(cx);
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .disabled(!live),
+                    )
+                    .child(
+                        menu_item(
                             "m-clip",
-                            IconName::Copy,
+                            gpui_kit_assets::IconName::Clipboard,
                             "Send clipboard",
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, _, window, cx| {
                                 this.show_menu = false;
                                 this.send_clipboard(cx);
+                                this.focus.focus(window, cx);
                                 cx.notify();
                             }),
                         )
@@ -1094,6 +1475,9 @@ impl Focusable for SessionView {
 
 impl Drop for SessionView {
     fn drop(&mut self) {
+        if self.slot_id != 0 {
+            release(&self.session_key, self.slot_id);
+        }
         // Window closed mid-session: keep the last picture as the preview.
         if self.phase == Phase::Connected {
             self.save_thumb();
@@ -1115,11 +1499,18 @@ impl Render for SessionView {
             .track_focus(&self.focus)
             .child({
                 let focus = self.focus.clone();
+                let view = cx.entity().downgrade();
                 canvas(
-                    |_, _, _| (),
-                    move |_, _, window, cx| {
-                        disable_platform_ime(window);
-                        window.handle_input(&focus, DisabledIme, cx);
+                    |bounds, _, _| bounds,
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus,
+                            SessionInputHandler {
+                                view: view.clone(),
+                                bounds,
+                            },
+                            cx,
+                        );
                     },
                 )
                 .w(px(0.))
@@ -1157,12 +1548,13 @@ impl Render for SessionView {
                     TitleBar::new().child(
                         h_flex()
                             .w_full()
-                            .px_2()
+                            .pr_2()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .font_semibold()
+                                    .text_sm()
+                                    .font_medium()
                                     .text_color(theme::ink(cx))
                                     .text_ellipsis()
                                     .child(self.title.clone()),
@@ -1238,7 +1630,7 @@ impl Render for SessionView {
                             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
                                 this.pointer_at(ev.position);
                             }))
-                            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, _| {
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
                                 this.wheel(ev);
                             }))
                             .child(self.render_picture(cx)),
@@ -1304,17 +1696,102 @@ fn dest_rect(
     }
 }
 
+/// Text on the system clipboard.
+///
+/// GPUI's Windows reader walks every clipboard format and gives up when none
+/// of them is one it knows. A plain `CF_UNICODETEXT` request still succeeds
+/// in that case, including when Windows has to synthesize it from `CF_TEXT`.
+fn clipboard_text(cx: &App) -> Option<String> {
+    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    #[cfg(all(windows, not(test)))]
+    if let Some(text) = read_windows_clipboard_text()
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    None
+}
+
+#[cfg(all(windows, not(test)))]
+fn read_windows_clipboard_text() -> Option<String> {
+    use std::time::Duration;
+
+    use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+
+    // `CF_UNICODETEXT`. Requesting it also yields text Windows synthesized
+    // from `CF_TEXT`, which an enumeration of the owner's formats can miss.
+    const CF_UNICODETEXT: u32 = 13;
+
+    let mut opened = false;
+    for _ in 0..10 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if !opened {
+        tracing::warn!("clipboard: OpenClipboard failed");
+        return None;
+    }
+
+    struct CloseGuard;
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseClipboard() };
+        }
+    }
+    let _close = CloseGuard;
+    unsafe { clipboard_unicode_text(CF_UNICODETEXT) }
+}
+
+#[cfg(all(windows, not(test)))]
+unsafe fn clipboard_unicode_text(format: u32) -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    let handle = unsafe { GetClipboardData(format) }.ok()?;
+    if handle.0.is_null() {
+        return None;
+    }
+    let global = HGLOBAL(handle.0);
+    let ptr = unsafe { GlobalLock(global) };
+    if ptr.is_null() {
+        return None;
+    }
+    struct Unlock(HGLOBAL);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = GlobalUnlock(self.0);
+            }
+        }
+    }
+    let _unlock = Unlock(global);
+    let words = unsafe { GlobalSize(global) } / 2;
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, words) };
+    let end = slice.iter().position(|unit| *unit == 0).unwrap_or(words);
+    let text = String::from_utf16_lossy(&slice[..end]).replace("\r\n", "\n");
+    if text.is_empty() { None } else { Some(text) }
+}
+
 fn toolbar_sep() -> impl IntoElement {
     div().w(px(1.)).h(px(18.)).mx_1().bg(theme::toolbar_line())
 }
 
 fn tool_btn(
     id: &'static str,
-    icon: IconName,
+    icon: impl Into<Icon>,
     tip: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     Button::new(id)
+        .tab_stop(false)
         .ghost()
         .icon(icon)
         // The toolbar is always dark; the ghost variant would otherwise use
@@ -1329,6 +1806,7 @@ fn key_chip(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     Button::new(label)
+        .tab_stop(false)
         .xsmall()
         .ghost()
         .text_color(theme::toolbar_fg())
@@ -1339,11 +1817,12 @@ fn key_chip(
 
 fn menu_item(
     id: &'static str,
-    icon: IconName,
+    icon: impl Into<Icon>,
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     Button::new(id)
+        .tab_stop(false)
         .ghost()
         .small()
         .w_full()
@@ -1354,80 +1833,182 @@ fn menu_item(
         .on_click(on_click)
 }
 
-/// Platform IME client that refuses composition and committed text.
-///
-/// VNC needs raw key down/up, not composed characters from an input method.
-struct DisabledIme;
+fn accepts_typing(phase: Phase, view_only: bool) -> bool {
+    phase == Phase::Connected && !view_only
+}
 
-impl InputHandler for DisabledIme {
-    fn selected_text_range(
-        &mut self,
-        _: bool,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<UTF16Selection> {
-        None
+impl SessionView {
+    fn accepts_typing(&self) -> bool {
+        accepts_typing(self.phase, self.view_only())
     }
 
-    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-        None
+    /// Leave this key for the input method. Not consuming it matters on
+    /// Windows: a handled key skips `TranslateMessage`, and the IME never
+    /// sees the letter.
+    fn yield_key_to_ime(&self, event: &KeyDownEvent, window: &Window) -> bool {
+        if !self.accepts_typing() {
+            return false;
+        }
+        let mods = &event.keystroke.modifiers;
+        let printable = event
+            .keystroke
+            .key_char
+            .as_ref()
+            .is_some_and(|text| !text.is_empty() && text.chars().all(|ch| !ch.is_control()));
+        ime_should_take_key(
+            self.ime_marked.is_some(),
+            mods.control,
+            mods.alt,
+            mods.platform,
+            printable,
+            ime_native_mode(window),
+        )
+    }
+
+    fn type_committed_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.send_keys(keystrokes_for_text(text));
+    }
+
+    fn caret_origin(&self, window: &Window) -> Point<Pixels> {
+        let mouse = window.mouse_position();
+        let picture = self.image_box.get();
+        if picture.contains(&mouse) {
+            mouse
+        } else if picture.size.width > px(0.) && picture.size.height > px(0.) {
+            picture.center()
+        } else {
+            mouse
+        }
+    }
+}
+
+/// Bridges GPUI's `InputHandler` to `SessionView` via a weak handle so the
+/// platform window's input handler cannot keep a closed session alive, and
+/// disables macOS press-and-hold so holding a key auto-repeats instead of
+/// opening the accent picker.
+struct SessionInputHandler {
+    view: WeakEntity<SessionView>,
+    bounds: Bounds<Pixels>,
+}
+
+impl InputHandler for SessionInputHandler {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.view
+            .update(cx, |view, cx| {
+                view.selected_text_range(ignore_disabled_input, window, cx)
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.view
+            .update(cx, |view, cx| view.marked_text_range(window, cx))
+            .ok()
+            .flatten()
     }
 
     fn text_for_range(
         &mut self,
-        _: Range<usize>,
-        _: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut App,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Option<String> {
-        None
+        self.view
+            .update(cx, |view, cx| {
+                view.text_for_range(range_utf16, adjusted_range, window, cx)
+            })
+            .ok()
+            .flatten()
     }
 
     fn replace_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
-        _: &str,
-        _: &mut Window,
-        _: &mut App,
+        replacement_range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
     ) {
+        let _ = self.view.update(cx, |view, cx| {
+            view.replace_text_in_range(replacement_range, text, window, cx)
+        });
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
-        _: &str,
-        _: Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut App,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
     ) {
+        let _ = self.view.update(cx, |view, cx| {
+            view.replace_and_mark_text_in_range(
+                range_utf16,
+                new_text,
+                new_selected_range,
+                window,
+                cx,
+            )
+        });
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        let _ = self
+            .view
+            .update(cx, |view, cx| view.unmark_text(window, cx));
+    }
 
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
-        _: &mut Window,
-        _: &mut App,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        None
+        let bounds = self.bounds;
+        self.view
+            .update(cx, |view, cx| {
+                view.bounds_for_range(range_utf16, bounds, window, cx)
+            })
+            .ok()
+            .flatten()
     }
 
     fn character_index_for_point(
         &mut self,
-        _: Point<Pixels>,
-        _: &mut Window,
-        _: &mut App,
+        point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Option<usize> {
-        None
+        self.view
+            .update(cx, |view, cx| {
+                view.character_index_for_point(point, window, cx)
+            })
+            .ok()
+            .flatten()
     }
 
-    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
-        false
+    fn element_bounds(&mut self, _: &mut Window, _: &mut App) -> Option<Bounds<Pixels>> {
+        Some(self.bounds)
     }
 
-    fn prefers_ime_for_printable_keys(&mut self, _: &mut Window, _: &mut App) -> bool {
-        false
+    fn accepts_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.view
+            .update(cx, |view, cx| view.accepts_text_input(window, cx))
+            .unwrap_or(false)
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.accepts_text_input(window, cx)
     }
 
     fn apple_press_and_hold_enabled(&mut self) -> bool {
@@ -1435,8 +2016,140 @@ impl InputHandler for DisabledIme {
     }
 }
 
-fn disable_platform_ime(window: &Window) {
-    macos_ime::disable(window);
+impl EntityInputHandler for SessionView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let marked = self.ime_marked.as_deref()?;
+        utf16_slice(marked, range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.ime_marked.as_deref().map(utf16_len).unwrap_or(0);
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let marked = self.ime_marked.as_deref()?;
+        Some(0..utf16_len(marked))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.ime_marked = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.ime_marked = None;
+        self.type_committed_text(text);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.ime_marked = if new_text.is_empty() {
+            None
+        } else {
+            Some(new_text.to_string())
+        };
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds {
+            origin: self.caret_origin(window),
+            size: size(px(1.), px(20.)),
+        })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
+    }
+
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.accepts_typing()
+    }
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn utf16_slice(text: &str, range: Range<usize>) -> Option<String> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if range.start > range.end || range.end > units.len() {
+        return None;
+    }
+    String::from_utf16(&units[range]).ok()
+}
+
+/// `true` when the Windows IME is open in its native (Chinese) mode.
+/// Tests never ask the system IME: a machine left in that mode would swallow
+/// the letter the keyboard test expects to forward.
+#[cfg(all(windows, not(test)))]
+fn ime_native_mode(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::Ime::{
+        IME_CMODE_NATIVE, IME_CONVERSION_MODE, ImmGetContext, ImmGetConversionStatus,
+        ImmGetOpenStatus, ImmReleaseContext,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut _);
+    unsafe {
+        let ctx = ImmGetContext(hwnd);
+        if ctx.is_invalid() {
+            return false;
+        }
+        let open = ImmGetOpenStatus(ctx).as_bool();
+        let mut mode = IME_CONVERSION_MODE::default();
+        let known = ImmGetConversionStatus(ctx, Some(&mut mode), None).as_bool();
+        let _ = ImmReleaseContext(hwnd, ctx);
+        open && known && mode.contains(IME_CMODE_NATIVE)
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn ime_native_mode(_: &Window) -> bool {
+    false
 }
 
 mod local_cursor {
@@ -1514,43 +2227,56 @@ mod local_cursor {
 #[cfg(test)]
 mod ui_tests;
 
-#[cfg(target_os = "macos")]
-mod macos_ime {
-    use gpui::Window;
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSArray, NSString};
-    use raw_window_handle::RawWindowHandle;
+#[cfg(test)]
+mod session_registry {
+    use super::{SESSIONS, SessionKey, release, reserve_slot};
 
-    pub fn disable(window: &Window) {
-        let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-            return;
-        };
-        let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
-        if view.is_null() {
-            return;
-        }
-        unsafe {
-            let view = &*view;
-            let ctx: *mut AnyObject = msg_send![view, inputContext];
-            if ctx.is_null() {
-                return;
-            }
-            let ctx = &*ctx;
-            // Empty locale list: no input sources, so CJK/dead-key IMEs cannot attach.
-            let empty = NSArray::<NSString>::new();
-            let _: () = msg_send![ctx, setAllowedInputSourceLocales: &*empty];
-            let _: () = msg_send![ctx, discardMarkedText];
-        }
+    fn reset(key: &SessionKey) {
+        SESSIONS.with(|slots| {
+            slots.borrow_mut().remove(key);
+        });
     }
-}
 
-#[cfg(not(target_os = "macos"))]
-mod macos_ime {
-    pub fn disable(_window: &gpui::Window) {}
+    fn has_slot(key: &SessionKey) -> bool {
+        SESSIONS.with(|slots| slots.borrow().contains_key(key))
+    }
+
+    #[test]
+    fn reserving_and_releasing_slots_is_scoped_by_canonical_machine_and_port() {
+        let key = SessionKey::new("Mac.local", 5900);
+        let other_port = SessionKey::new("mac.local", 5901);
+        reset(&key);
+        reset(&other_port);
+
+        let id = reserve_slot(&key);
+        assert!(has_slot(&SessionKey::new("MAC.LOCAL", 5900)));
+        assert!(!has_slot(&other_port));
+        let other = reserve_slot(&other_port);
+
+        // Stale release with an old id must not remove a newer slot.
+        release(&key, id.wrapping_add(1));
+        assert!(has_slot(&key));
+
+        release(&key, id);
+        assert!(!has_slot(&key));
+        release(&other_port, other);
+    }
+
+    #[test]
+    fn loopback_spellings_are_one_machine() {
+        assert_eq!(
+            SessionKey::new("LocalHost.", 5900),
+            SessionKey::new("[::1]", 5900)
+        );
+        assert_eq!(
+            SessionKey::new("127.0.0.1", 5901),
+            SessionKey::new("localhost", 5901)
+        );
+        assert_ne!(
+            SessionKey::new("mac.local", 5900),
+            SessionKey::new("10.0.0.8", 5900)
+        );
+    }
 }
 
 #[cfg(test)]

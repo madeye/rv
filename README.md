@@ -12,7 +12,7 @@ A native desktop VNC viewer written in Rust with [GPUI](https://www.gpui.rs/). D
 - Fit / 1:1 (scrollable) / stretch scaling and full screen
 - Mouse (left/middle/right, vertical + horizontal wheel), keyboard, Ctrl+Alt+Del and extra keys (Ctrl/Alt/Win/Tab/Esc/Caps — Caps toggles the remote caps-lock)
 - Reconnect from the disconnect / error overlay
-- Clipboard sync (Latin-1, per RFB)
+- Bidirectional UTF-8 clipboard sync, including Chinese (Extended Clipboard on standard RFB servers and Apple's Screen Sharing pasteboard over the main ARD connection)
 - VNC Auth, Tight / ZRLE / TRLE / Raw encodings
 - Mac Screen Sharing / Apple Remote Desktop (ARD) login using the **Username** and **Password** fields in connection properties. ARD encrypts credentials, but requires no legacy VNC password setting on the Mac. Use **Let server choose**; **Always on** still requires VeNCrypt session TLS.
 - VeNCrypt TLS: `TLSVnc` / `TLSNone` (anonymous TLS, TigerVNC's default) via OpenSSL, `X509Vnc` / `X509None` via rustls with WebPKI roots. `Let server choose` picks encryption automatically when the server offers nothing else
