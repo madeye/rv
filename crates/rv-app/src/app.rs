@@ -115,7 +115,7 @@ impl AddressBookApp {
         Self::with_book(book, read_only, status, window, cx)
     }
 
-    fn with_book(
+    pub(crate) fn with_book(
         book: AddressBook,
         read_only: bool,
         status: SharedString,
@@ -209,7 +209,7 @@ impl AddressBookApp {
         }
     }
 
-    fn set_status(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub(crate) fn set_status(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.status = text.into();
         cx.notify();
     }
@@ -430,6 +430,16 @@ impl AddressBookApp {
         let Some(conn) = self.book.get(id) else {
             return;
         };
+        let title = if conn.name.trim().is_empty() {
+            conn.host.clone()
+        } else {
+            conn.name.clone()
+        };
+        if let Some(existing) = session_window::activate_existing(&conn.host, conn.port, cx) {
+            self.status = existing.status(&title).into();
+            cx.notify();
+            return;
+        }
         let remember = conn.remember_password;
         self.credential_busy = true;
         self.set_status(
@@ -473,7 +483,6 @@ impl AddressBookApp {
     }
 
     fn launch(&mut self, req: ConnectRequest, cx: &mut Context<Self>) {
-        self.status = format!("Connecting to {}…", req.display_name()).into();
         let title = req.display_name().to_string();
         let prefs = self.book.prefs();
         let options = session_window::SessionOptions {
@@ -483,7 +492,8 @@ impl AddressBookApp {
             hide_shots: prefs.hide_screenshots,
             thumb_path: req.connection_id.map(|id| self.book.paths().thumb_path(id)),
         };
-        session_window::open(req, title, options, cx);
+        let outcome = session_window::open(req, title.clone(), options, cx.entity(), cx);
+        self.status = outcome.status(&title).into();
         cx.notify();
     }
 

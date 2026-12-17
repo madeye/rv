@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -19,6 +20,7 @@ use rv_core::{CAD_KEYSYMS, ConnectRequest, Keyboard, ScaleMode, XK_ALT_L, XK_CON
 use rv_session::{SessionEvent, SessionHandle};
 
 use crate::actions::*;
+use crate::app::AddressBookApp;
 use crate::theme;
 
 pub struct SessionOptions {
@@ -41,7 +43,83 @@ const BTN_WHEEL_DOWN: u8 = 16;
 const BTN_WHEEL_LEFT: u8 = 32;
 const BTN_WHEEL_RIGHT: u8 = 64;
 
-pub fn open(req: ConnectRequest, title: String, session: SessionOptions, cx: &mut App) {
+pub(crate) enum OpenResult {
+    Started,
+    AlreadyOpen,
+    AlreadyConnecting,
+    Reconnecting,
+}
+
+impl OpenResult {
+    pub(crate) fn status(&self, title: &str) -> String {
+        match self {
+            Self::Started => format!("Connecting to {title}…"),
+            Self::AlreadyOpen => format!("{title} is already open"),
+            Self::AlreadyConnecting => format!("Already connecting to {title}…"),
+            Self::Reconnecting => format!("Reconnecting to {title}…"),
+        }
+    }
+}
+
+/// Bring forward a live session that is already open or opening for this host
+/// and port.
+///
+/// Returns `None` when there is no live window, including an ended session
+/// window so the caller reloads the latest credentials and settings before
+/// reconnecting it through [`open`].
+pub(crate) fn activate_existing(host: &str, port: u16, cx: &mut App) -> Option<OpenResult> {
+    let key = SessionKey::new(host, port);
+    let slot = SESSIONS.with(|slots| slots.borrow().get(&key).cloned())?;
+    let Some(window) = slot.window else {
+        return Some(OpenResult::AlreadyConnecting);
+    };
+    if slot
+        .view
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .is_some_and(|view| view.read(cx).phase == Phase::Ended)
+    {
+        return None;
+    }
+    match window.update(cx, |_, window, _| window.activate_window()) {
+        Ok(()) => Some(OpenResult::AlreadyOpen),
+        Err(_) => {
+            release(&key, slot.id);
+            None
+        }
+    }
+}
+
+pub fn open(
+    req: ConnectRequest,
+    title: String,
+    session: SessionOptions,
+    book: Entity<AddressBookApp>,
+    cx: &mut App,
+) -> OpenResult {
+    let key = SessionKey::new(&req.host, req.port);
+    if let Some(slot) = SESSIONS.with(|slots| slots.borrow().get(&key).cloned()) {
+        let Some(window) = slot.window else {
+            return OpenResult::AlreadyConnecting;
+        };
+        if window
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+        {
+            if let Some(view) = slot.view.as_ref().and_then(WeakEntity::upgrade)
+                && view.read(cx).phase == Phase::Ended
+            {
+                view.update(cx, |view, cx| view.reconnect_with(req, title, session, cx));
+                return OpenResult::Reconnecting;
+            }
+            return OpenResult::AlreadyOpen;
+        }
+        // The window is already gone; clear the stale record before reserving
+        // a new slot.
+        release(&key, slot.id);
+    }
+
+    let slot_id = reserve_slot(&key);
     // Open after the current window update finishes. Nesting `open_window`
     // inside another window's constructor tears the session window down.
     cx.spawn(async move |cx| {
@@ -58,17 +136,126 @@ pub fn open(req: ConnectRequest, title: String, session: SessionOptions, cx: &mu
         });
         // `open_window` returns a task. Dropping it before it runs cancels the
         // request, so the address book stays on "Connecting to…" forever.
-        if let Err(error) = cx
+        let opened = cx
             .open_window(window_options, move |window, cx| {
-                let view = cx.new(|cx| SessionView::new(req, title, session, window, cx));
+                let view = cx.new(|cx| SessionView::new(req, title, session, slot_id, window, cx));
                 cx.new(|cx| gpui_component::Root::new(view, window, cx))
             })
-            .await
-        {
-            tracing::error!("failed to open session window: {error:#}");
+            .await;
+        match opened {
+            Ok(handle) => publish(&key, slot_id, handle.into()),
+            Err(error) => {
+                release(&key, slot_id);
+                tracing::error!("failed to open session window: {error:#}");
+                book.update(cx, |app, cx| {
+                    app.set_status(format!("Failed to open the session window: {error:#}"), cx);
+                });
+            }
         }
     })
     .detach();
+    OpenResult::Started
+}
+
+/// One remote machine: a canonical host plus the RFB port.
+///
+/// Loopback spellings are the same machine. Other names are not resolved to
+/// IP addresses: that lookup can block the UI thread, and a name is not
+/// always the address the user typed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SessionKey {
+    host: String,
+    port: u16,
+}
+
+impl SessionKey {
+    fn new(host: &str, port: u16) -> Self {
+        Self {
+            host: canonical_host(host),
+            port,
+        }
+    }
+}
+
+fn canonical_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    match host.as_str() {
+        "localhost" | "127.0.0.1" | "::1" | "0:0:0:0:0:0:0:1" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[derive(Clone)]
+struct Slot {
+    id: u64,
+    /// `None` until the window exists. A second click during that gap must
+    /// not start another connection to the same machine.
+    window: Option<AnyWindowHandle>,
+    /// Weak so closing the OS window drops `SessionView` (and releases the
+    /// slot, disconnects the RFB worker, and stops the 16 ms pump timer).
+    view: Option<WeakEntity<SessionView>>,
+}
+
+thread_local! {
+    static SESSIONS: RefCell<HashMap<SessionKey, Slot>> = RefCell::new(HashMap::new());
+    static NEXT_SLOT: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_slot() -> u64 {
+    NEXT_SLOT.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1).max(1));
+        id
+    })
+}
+
+fn reserve_slot(key: &SessionKey) -> u64 {
+    let id = next_slot();
+    SESSIONS.with(|slots| {
+        slots.borrow_mut().insert(
+            key.clone(),
+            Slot {
+                id,
+                window: None,
+                view: None,
+            },
+        );
+    });
+    id
+}
+
+fn publish(key: &SessionKey, id: u64, window: AnyWindowHandle) {
+    SESSIONS.with(|slots| {
+        if let Some(slot) = slots.borrow_mut().get_mut(key)
+            && slot.id == id
+        {
+            slot.window = Some(window);
+        }
+    });
+}
+
+fn attach_view(key: &SessionKey, id: u64, view: WeakEntity<SessionView>) {
+    SESSIONS.with(|slots| {
+        if let Some(slot) = slots.borrow_mut().get_mut(key)
+            && slot.id == id
+        {
+            slot.view = Some(view);
+        }
+    });
+}
+
+fn release(key: &SessionKey, id: u64) {
+    SESSIONS.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        if slots.get(key).is_some_and(|slot| slot.id == id) {
+            slots.remove(key);
+        }
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,6 +268,10 @@ enum Phase {
 
 pub struct SessionView {
     req: ConnectRequest,
+    session_key: SessionKey,
+    /// `0` is an untracked view (offscreen tests). A real window removes only
+    /// its own slot, so a closed view cannot clear a newer session.
+    slot_id: u64,
     handle: SessionHandle,
     title: SharedString,
     status: SharedString,
@@ -116,11 +307,12 @@ impl SessionView {
         req: ConnectRequest,
         title: String,
         options: SessionOptions,
+        slot_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let handle = SessionHandle::spawn(req.clone());
-        Self::with_handle(req, title, options, handle, window, cx)
+        Self::with_handle(req, title, options, handle, slot_id, window, cx)
     }
 
     fn with_handle(
@@ -128,6 +320,7 @@ impl SessionView {
         title: String,
         options: SessionOptions,
         handle: SessionHandle,
+        slot_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -157,8 +350,14 @@ impl SessionView {
         })
         .detach();
 
+        let session_key = SessionKey::new(&req.host, req.port);
+        if slot_id != 0 {
+            attach_view(&session_key, slot_id, cx.entity().downgrade());
+        }
         Self {
             req,
+            session_key,
+            slot_id,
             handle,
             title: title.into(),
             status: "Connecting…".into(),
@@ -424,6 +623,21 @@ impl SessionView {
         self.handle.close();
         self.status = "Disconnecting…".into();
         cx.notify();
+    }
+
+    fn reconnect_with(
+        &mut self,
+        req: ConnectRequest,
+        title: String,
+        options: SessionOptions,
+        cx: &mut Context<Self>,
+    ) {
+        self.req = req;
+        self.title = title.into();
+        self.menu_key = options.menu_key;
+        self.hide_shots = options.hide_shots;
+        self.thumb_path = options.thumb_path;
+        self.reconnect(cx);
     }
 
     fn reconnect(&mut self, cx: &mut Context<Self>) {
@@ -1101,6 +1315,9 @@ impl Focusable for SessionView {
 
 impl Drop for SessionView {
     fn drop(&mut self) {
+        if self.slot_id != 0 {
+            release(&self.session_key, self.slot_id);
+        }
         // Window closed mid-session: keep the last picture as the preview.
         if self.phase == Phase::Connected {
             self.save_thumb();
@@ -1559,6 +1776,58 @@ mod macos_ime {
 #[cfg(not(target_os = "macos"))]
 mod macos_ime {
     pub fn disable(_window: &gpui::Window) {}
+}
+
+#[cfg(test)]
+mod session_registry {
+    use super::{SESSIONS, SessionKey, release, reserve_slot};
+
+    fn reset(key: &SessionKey) {
+        SESSIONS.with(|slots| {
+            slots.borrow_mut().remove(key);
+        });
+    }
+
+    fn has_slot(key: &SessionKey) -> bool {
+        SESSIONS.with(|slots| slots.borrow().contains_key(key))
+    }
+
+    #[test]
+    fn reserving_and_releasing_slots_is_scoped_by_canonical_machine_and_port() {
+        let key = SessionKey::new("Mac.local", 5900);
+        let other_port = SessionKey::new("mac.local", 5901);
+        reset(&key);
+        reset(&other_port);
+
+        let id = reserve_slot(&key);
+        assert!(has_slot(&SessionKey::new("MAC.LOCAL", 5900)));
+        assert!(!has_slot(&other_port));
+        let other = reserve_slot(&other_port);
+
+        // Stale release with an old id must not remove a newer slot.
+        release(&key, id.wrapping_add(1));
+        assert!(has_slot(&key));
+
+        release(&key, id);
+        assert!(!has_slot(&key));
+        release(&other_port, other);
+    }
+
+    #[test]
+    fn loopback_spellings_are_one_machine() {
+        assert_eq!(
+            SessionKey::new("LocalHost.", 5900),
+            SessionKey::new("[::1]", 5900)
+        );
+        assert_eq!(
+            SessionKey::new("127.0.0.1", 5901),
+            SessionKey::new("localhost", 5901)
+        );
+        assert_ne!(
+            SessionKey::new("mac.local", 5900),
+            SessionKey::new("10.0.0.8", 5900)
+        );
+    }
 }
 
 #[cfg(test)]

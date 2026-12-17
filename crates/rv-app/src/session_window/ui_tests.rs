@@ -2,7 +2,7 @@ use super::{Phase, SessionOptions, SessionView};
 use crate::actions::*;
 use gpui::{
     AppContext, Bounds, Entity, Modifiers, MouseButton, MouseExitEvent, Pixels, TestAppContext,
-    VisualTestContext, point, px, size,
+    VisualContext as _, VisualTestContext, point, px, size,
 };
 use rv_core::{ConnectRequest, ScaleMode};
 use rv_session::{SessionCommand, SessionEvent, SessionHandle, SessionTestPeer};
@@ -43,6 +43,7 @@ fn setup(
                     thumb_path: None,
                 },
                 handle,
+                0,
                 window,
                 cx,
             );
@@ -209,4 +210,115 @@ fn offscreen_keyboard_forwards_pairs_and_consumes_menu_shortcuts(cx: &mut TestAp
         .collect();
     assert_eq!(keys, [(u32::from(b'a'), true), (u32::from(b'a'), false)]);
     view.read_with(cx, |view, _| assert!(!view.show_menu));
+}
+
+#[gpui::test]
+fn offscreen_a_dead_session_window_does_not_stick_the_machine(cx: &mut TestAppContext) {
+    let (view, cx, _peer) = setup(cx, false);
+    let key = super::SessionKey::new("example.test", 5900);
+    view.update(cx, |view, cx| {
+        let id = super::reserve_slot(&key);
+        view.slot_id = id;
+        super::attach_view(&key, id, cx.entity().downgrade());
+        let bogus = gpui::WindowHandle::<SessionView>::new(gpui::WindowId::from(u64::MAX)).into();
+        super::publish(&key, id, bogus);
+    });
+    cx.update(|_, app| {
+        assert!(super::activate_existing("example.test", 5900, app).is_none());
+    });
+    super::SESSIONS.with(|slots| {
+        assert!(
+            !slots.borrow().contains_key(&key),
+            "a dead window must clear the stale slot"
+        );
+    });
+}
+
+#[gpui::test]
+fn offscreen_closing_session_window_drops_view_and_releases_slot(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    let key = super::SessionKey::new("example.test", 5900);
+    let window = cx.window_handle();
+    let weak = view.downgrade();
+    view.update(cx, |view, cx| {
+        let id = super::reserve_slot(&key);
+        view.slot_id = id;
+        super::attach_view(&key, id, cx.entity().downgrade());
+        super::publish(&key, id, window);
+    });
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(
+        weak.upgrade().is_none(),
+        "the session registry must not keep a closed SessionView alive"
+    );
+    super::SESSIONS.with(|slots| {
+        assert!(
+            !slots.borrow().contains_key(&key),
+            "dropping SessionView must release its registry slot"
+        );
+    });
+    assert!(
+        commands(&mut peer)
+            .iter()
+            .any(|cmd| matches!(cmd, SessionCommand::Close)),
+        "closing the window must shut down the RFB worker"
+    );
+}
+
+#[gpui::test]
+fn offscreen_reopening_an_ended_session_refreshes_request_and_reconnects(cx: &mut TestAppContext) {
+    let (view, cx, _peer) = setup(cx, false);
+    let key = super::SessionKey::new("example.test", 5900);
+    let window = cx.window_handle();
+    view.update(cx, |view, cx| {
+        view.phase = Phase::Ended;
+        let id = super::reserve_slot(&key);
+        view.slot_id = id;
+        super::attach_view(&key, id, cx.entity().downgrade());
+        super::publish(&key, id, window);
+    });
+    // `activate_existing` must let the caller reload fresh credentials before
+    // reconnecting an ended session.
+    cx.cx.update(|app| {
+        assert!(super::activate_existing("example.test", 5900, app).is_none());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let ab = rv_core::AddressBook::load(rv_core::StorePaths::in_dir(dir.path().into())).unwrap();
+    let book = cx.update(|window, cx| {
+        cx.new(|cx| crate::app::AddressBookApp::with_book(ab, false, "Ready".into(), window, cx))
+    });
+    let mut updated = rv_core::Connection::new("Renamed desktop", "example.test", 5900);
+    updated.username = Some("new-user".into());
+    let req = ConnectRequest::from_connection(&updated, Some("new-secret".into()));
+    let outcome = cx.cx.update(|app| {
+        super::open(
+            req,
+            "Renamed desktop".into(),
+            SessionOptions {
+                scale: ScaleMode::Fit,
+                pin_toolbar: true,
+                menu_key: "f9".into(),
+                hide_shots: true,
+                thumb_path: None,
+            },
+            book,
+            app,
+        )
+    });
+    assert!(matches!(outcome, super::OpenResult::Reconnecting));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.phase, Phase::Connecting);
+        assert_eq!(view.title.as_ref(), "Renamed desktop");
+        assert_eq!(view.req.username.as_deref(), Some("new-user"));
+        assert_eq!(view.req.password.as_deref(), Some("new-secret"));
+        assert_eq!(view.menu_key.as_str(), "f9");
+    });
+    // Clean up the slot before `setup`'s test context exits.
+    view.update(cx, |view, _| {
+        super::release(&key, view.slot_id);
+        view.slot_id = 0;
+    });
 }
