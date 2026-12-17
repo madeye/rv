@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
-    Disableable as _, Icon, IconName, Sizable, StyledExt, TitleBar,
+    Disableable as _, Icon, IconName, Sizable, StyledExt, TITLE_BAR_HEIGHT, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -609,6 +609,68 @@ impl AddressBookApp {
         cx.notify();
     }
 
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let toggle = div().debug_selector(|| "sidebar-toggle".into()).child(
+            SidebarToggleButton::new()
+                .collapsed(self.collapsed)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.on_toggle_sidebar(&ToggleSidebar, window, cx);
+                })),
+        );
+        let title = div()
+            .text_sm()
+            .font_medium()
+            .text_color(theme::ink(cx))
+            .child("RV Viewer");
+
+        // On Windows the title bar content is a caption drag region. The
+        // system consumes the mouse release there, so a button inside it
+        // never receives a click. The toggle sits in the client area beside
+        // that region and shares the bar's height and border.
+        if cfg!(windows) {
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .items_stretch()
+                .bg(theme::title_bar(cx))
+                .border_b_1()
+                .border_color(theme::title_bar_border(cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .h(TITLE_BAR_HEIGHT)
+                        .pl_2()
+                        .child(toggle),
+                )
+                .child(
+                    // TitleBar's own root does not grow. Without a flex child
+                    // around it, the minimize, maximize and close buttons sit
+                    // immediately after the title instead of on the right edge.
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h(TITLE_BAR_HEIGHT)
+                        .justify_center()
+                        .child(
+                            TitleBar::new()
+                                .w_full()
+                                .border_0()
+                                .rounded_tl(px(0.))
+                                .bg(theme::title_bar(cx))
+                                .child(title),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            TitleBar::new()
+                .child(toggle)
+                .child(title)
+                .into_any_element()
+        }
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let labels = self.book.labels();
         let filter = self.filter.clone();
@@ -1140,29 +1202,7 @@ impl Render for AddressBookApp {
             .on_action(cx.listener(Self::on_duplicate))
             .on_action(cx.listener(Self::on_close_modal))
             .on_action(|_: &QuitApp, _, cx| cx.quit())
-            .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .pr_3()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            SidebarToggleButton::new()
-                                .collapsed(self.collapsed)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.collapsed = !this.collapsed;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .font_semibold()
-                                .text_color(theme::ink(cx))
-                                .child("RV Viewer"),
-                        ),
-                ),
-            )
+            .child(self.render_title_bar(cx))
             .child(
                 h_flex()
                     .h(px(48.))

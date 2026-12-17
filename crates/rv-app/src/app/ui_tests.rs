@@ -172,6 +172,15 @@ fn offscreen_search_and_view_shortcuts_keep_address_book_intact(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn offscreen_sidebar_toggle_button_collapses_and_expands(cx: &mut TestAppContext) {
+    let (app, cx, _dir) = setup(cx, vec![]);
+    click(cx, "sidebar-toggle");
+    app.read_with(cx, |app, _| assert!(app.collapsed));
+    click(cx, "sidebar-toggle");
+    app.read_with(cx, |app, _| assert!(!app.collapsed));
+}
+
+#[gpui::test]
 fn offscreen_username_can_be_cleared_and_does_not_leak_into_new_connection(
     cx: &mut TestAppContext,
 ) {

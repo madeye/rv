@@ -1164,12 +1164,13 @@ impl Render for SessionView {
                     TitleBar::new().child(
                         h_flex()
                             .w_full()
-                            .px_2()
+                            .pr_2()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .font_semibold()
+                                    .text_sm()
+                                    .font_medium()
                                     .text_color(theme::ink(cx))
                                     .text_ellipsis()
                                     .child(self.title.clone()),
