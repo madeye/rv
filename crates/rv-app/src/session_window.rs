@@ -759,9 +759,10 @@ impl SessionView {
                 } else {
                     "Pin toolbar"
                 },
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.pin_toolbar = !this.pin_toolbar;
                     this.toolbar_open = this.pin_toolbar;
+                    this.focus.focus(window, cx);
                     cx.notify();
                 }),
             ))
@@ -778,18 +779,23 @@ impl SessionView {
                 } else {
                     "Full screen (⇧⌘F)"
                 },
-                cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_fullscreen(window, cx);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(
                 Button::new("scale")
+                    .tab_stop(false)
                     .ghost()
                     .text_color(theme::toolbar_fg())
                     .icon(IconName::ResizeCorner)
                     .label(self.scale.label())
                     .tooltip("Scaling: click to cycle")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         let next = this.scale.cycle();
                         this.set_scale(next, cx);
+                        this.focus.focus(window, cx);
                     })),
             )
             .child(toolbar_sep())
@@ -798,8 +804,9 @@ impl SessionView {
                     "cad",
                     IconName::SquareTerminal,
                     "Send Ctrl+Alt+Del",
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         this.send_cad();
+                        this.focus.focus(window, cx);
                         cx.notify();
                     }),
                 )
@@ -807,27 +814,45 @@ impl SessionView {
             )
             .child(key_chip(
                 "Ctrl",
-                cx.listener(|this, _, _, _| this.tap_key(XK_CONTROL_L)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(XK_CONTROL_L);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Alt",
-                cx.listener(|this, _, _, _| this.tap_key(XK_ALT_L)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(XK_ALT_L);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Win",
-                cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_SUPER_L)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(rv_core::XK_SUPER_L);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Tab",
-                cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_TAB)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(rv_core::XK_TAB);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Esc",
-                cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_ESCAPE)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(rv_core::XK_ESCAPE);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(key_chip(
                 "Caps",
-                cx.listener(|this, _, _, _| this.tap_key(rv_core::XK_CAPS_LOCK)),
+                cx.listener(|this, _, window, cx| {
+                    this.tap_key(rv_core::XK_CAPS_LOCK);
+                    this.focus.focus(window, cx);
+                }),
             ))
             .child(toolbar_sep())
             .child(
@@ -835,8 +860,9 @@ impl SessionView {
                     "clip",
                     IconName::Copy,
                     "Send clipboard to remote",
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         this.send_clipboard(cx);
+                        this.focus.focus(window, cx);
                         cx.notify();
                     }),
                 )
@@ -854,18 +880,21 @@ impl SessionView {
             )
             .child(
                 Button::new("info")
+                    .tab_stop(false)
                     .ghost()
                     .text_color(theme::toolbar_fg())
                     .icon(IconName::Info)
                     .selected(self.info_open)
                     .tooltip("Connection info")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.info_open = !this.info_open;
+                        this.focus.focus(window, cx);
                         cx.notify();
                     })),
             )
             .child(
                 Button::new("disc")
+                    .tab_stop(false)
                     .ghost()
                     .icon(IconName::WindowClose)
                     .text_color(theme::danger(cx))
@@ -996,6 +1025,7 @@ impl SessionView {
                             .children([ScaleMode::Fit, ScaleMode::Actual, ScaleMode::Stretch].map(
                                 |mode| {
                                     Button::new(SharedString::from(format!("m-scale-{mode:?}")))
+                                        .tab_stop(false)
                                         .xsmall()
                                         .when(scale == mode, |b| b.primary())
                                         .when(scale != mode, |b| {
@@ -1013,9 +1043,10 @@ impl SessionView {
                             "m-cad",
                             IconName::SquareTerminal,
                             "Send Ctrl+Alt+Del",
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, _, window, cx| {
                                 this.show_menu = false;
                                 this.send_cad();
+                                this.focus.focus(window, cx);
                                 cx.notify();
                             }),
                         )
@@ -1026,9 +1057,10 @@ impl SessionView {
                             "m-clip",
                             IconName::Copy,
                             "Send clipboard",
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, _, window, cx| {
                                 this.show_menu = false;
                                 this.send_clipboard(cx);
+                                this.focus.focus(window, cx);
                                 cx.notify();
                             }),
                         )
@@ -1644,6 +1676,7 @@ fn tool_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     Button::new(id)
+        .tab_stop(false)
         .ghost()
         .icon(icon)
         // The toolbar is always dark; the ghost variant would otherwise use
@@ -1658,6 +1691,7 @@ fn key_chip(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     Button::new(label)
+        .tab_stop(false)
         .xsmall()
         .ghost()
         .text_color(theme::toolbar_fg())
@@ -1673,6 +1707,7 @@ fn menu_item(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     Button::new(id)
+        .tab_stop(false)
         .ghost()
         .small()
         .w_full()

@@ -132,6 +132,16 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-f", SessionFullscreen, Some("Session")),
         KeyBinding::new("cmd-w", SessionClose, Some("Session")),
         KeyBinding::new("f8", SessionMenu, Some("Session")),
+        // Suppress Root's focus-navigation, local copy, and context-menu
+        // bindings while a VNC session has focus so Tab / Shift+Tab / etc. go
+        // straight to the remote desktop.
+        KeyBinding::new("tab", NoAction, Some("Session")),
+        KeyBinding::new("shift-tab", NoAction, Some("Session")),
+        KeyBinding::new("shift-f10", NoAction, Some("Session")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", NoAction, Some("Session")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", NoAction, Some("Session")),
     ]);
 }
 

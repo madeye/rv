@@ -456,3 +456,27 @@ fn offscreen_reopening_an_ended_session_refreshes_request_and_reconnects(cx: &mu
         view.slot_id = 0;
     });
 }
+
+#[gpui::test]
+fn offscreen_tab_is_forwarded_to_remote_instead_of_focusing_toolbar(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    for key in ["tab", "shift-tab"] {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+    }
+    assert_eq!(
+        typed_keys(&mut peer),
+        [
+            (rv_core::XK_TAB, true),
+            (rv_core::XK_TAB, false),
+            (rv_core::XK_TAB, true),
+            (rv_core::XK_TAB, false),
+        ],
+        "Tab and Shift+Tab must reach the remote session instead of moving focus to toolbar controls"
+    );
+    let still_focused = cx.update(|window, cx| view.read(cx).focus.is_focused(window));
+    assert!(still_focused, "SessionView must keep focus after Tab");
+}
