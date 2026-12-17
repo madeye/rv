@@ -13,6 +13,7 @@ workspace = true
 test-support = []
 
 [dependencies]
+flate2 = "1"
 rv-core.workspace = true
 image.workspace = true
 rustls.workspace = true
@@ -20,7 +21,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
-vnc.workspace = true
 webpki-roots.workspace = true
 openssl.workspace = true
 tokio-openssl.workspace = true

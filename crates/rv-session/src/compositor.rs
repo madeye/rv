@@ -1,4 +1,4 @@
-use vnc::{Rect, VncEvent};
+use crate::rfb::Rect;
 
 /// CPU-side framebuffer composed from RFB rects.
 ///
@@ -23,43 +23,8 @@ impl Framebuffer {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    pub fn apply(&mut self, event: VncEvent) -> Apply {
-        match event {
-            VncEvent::SetResolution(screen) => {
-                self.resize(screen.width, screen.height);
-                Apply::Resized
-            }
-            VncEvent::RawImage(rect, data) => {
-                self.blit(&rect, &data);
-                Apply::Dirty
-            }
-            VncEvent::Copy(dst, src) => {
-                self.copy_rect(dst, src);
-                Apply::Dirty
-            }
-            VncEvent::JpegImage(rect, data) => {
-                if self.blit_jpeg(&rect, &data) {
-                    Apply::Dirty
-                } else {
-                    Apply::Ignored
-                }
-            }
-            // Cursor pseudo-rects carry the hotspot in `x`/`y`, not a screen
-            // position; painting them into the framebuffer draws the cursor
-            // bitmap in the top-left corner. The session does not advertise
-            // the cursor pseudo-encoding, so servers keep rendering the
-            // pointer into ordinary updates and this stays a no-op.
-            VncEvent::SetCursor(..) => Apply::Ignored,
-            VncEvent::Text(text) => Apply::Clipboard(text),
-            VncEvent::Bell => Apply::Bell,
-            VncEvent::Error(e) => Apply::Error(e),
-            VncEvent::SetPixelFormat(_) => Apply::Ignored,
-            _ => Apply::Ignored,
-        }
-    }
-
-    /// Copy a rect of packed 4-byte pixels (already in framebuffer order) into place.
-    fn blit(&mut self, rect: &Rect, data: &[u8]) {
+    /// Copy a rect of packed 4-byte BGRA pixels into place.
+    pub fn blit(&mut self, rect: Rect, data: &[u8]) {
         if self.width == 0 || self.height == 0 {
             return;
         }
@@ -92,19 +57,35 @@ impl Framebuffer {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    fn blit_jpeg(&mut self, rect: &Rect, data: &[u8]) -> bool {
-        match image::load_from_memory_with_format(data, image::ImageFormat::Jpeg) {
-            Ok(img) => {
-                let mut rgba = img.into_rgba8().into_raw();
-                swap_red_blue(&mut rgba);
-                self.blit(rect, &rgba);
-                true
-            }
-            Err(_) => false,
+    /// Fill a rectangle with one packed BGRA pixel without intermediate allocations.
+    pub fn fill_rect(&mut self, rect: Rect, bgra: [u8; 4]) {
+        if self.width == 0 || self.height == 0 || rect.width == 0 || rect.height == 0 {
+            return;
         }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let dx = rect.x as usize;
+        if dx >= w {
+            return;
+        }
+        let copy_w = (rect.width as usize).min(w - dx);
+        for row in 0..rect.height as usize {
+            let dy = rect.y as usize + row;
+            if dy >= h {
+                break;
+            }
+            let start = (dy * w + dx) * 4;
+            let end = start + copy_w * 4;
+            if end <= self.pixels.len() {
+                for px in self.pixels[start..end].as_chunks_mut::<4>().0 {
+                    px.copy_from_slice(&bgra);
+                }
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
     }
 
-    fn copy_rect(&mut self, dst: Rect, src: Rect) {
+    pub fn copy_rect(&mut self, dst: Rect, src: Rect) {
         let w = self.width as usize;
         let h = self.height as usize;
         let rw = src.width.min(dst.width) as usize;
@@ -121,62 +102,50 @@ impl Framebuffer {
             }
             let copy_w = rw.min(w - sx);
             let src_off = (sy * w + sx) * 4;
-            let tmp_off = row * rw * 4;
+            let dst_off = row * rw * 4;
             let bytes = copy_w * 4;
-            if src_off + bytes <= self.pixels.len() {
-                tmp[tmp_off..tmp_off + bytes]
-                    .copy_from_slice(&self.pixels[src_off..src_off + bytes]);
-            }
+            tmp[dst_off..dst_off + bytes].copy_from_slice(&self.pixels[src_off..src_off + bytes]);
         }
-        for row in 0..rh {
-            let dy = dst.y as usize + row;
-            let dx = dst.x as usize;
-            if dy >= h || dx >= w {
-                continue;
-            }
-            let copy_w = rw.min(w - dx);
-            let dst_off = (dy * w + dx) * 4;
-            let tmp_off = row * rw * 4;
-            let bytes = copy_w * 4;
-            if dst_off + bytes <= self.pixels.len() {
-                self.pixels[dst_off..dst_off + bytes]
-                    .copy_from_slice(&tmp[tmp_off..tmp_off + bytes]);
-            }
-        }
-        self.generation = self.generation.wrapping_add(1);
+        self.blit(dst, &tmp);
     }
 
-    pub fn thumbnail_png(&self, max_edge: u32) -> Option<Vec<u8>> {
-        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+    /// Downscaled PNG preview for the address-book card.
+    pub fn thumbnail_png(&self, max_w: u32) -> Option<Vec<u8>> {
+        if self.width == 0 || self.height == 0 {
             return None;
         }
         let mut rgba = self.pixels.clone();
         swap_red_blue(&mut rgba);
-        let img = image::RgbaImage::from_raw(self.width as u32, self.height as u32, rgba)?;
-        let img = image::DynamicImage::ImageRgba8(img);
-        let thumb = img.thumbnail(max_edge, max_edge);
+        let img = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+            self.width.into(),
+            self.height.into(),
+            rgba,
+        )?;
+        let scaled = if u32::from(self.width) > max_w {
+            let new_h = (u32::from(self.height) * max_w / u32::from(self.width)).max(1);
+            image::imageops::resize(&img, max_w, new_h, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
         let mut out = Vec::new();
-        thumb
-            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-            .ok()?;
+        let encoder = image::codecs::png::PngEncoder::new(&mut out);
+        image::ImageEncoder::write_image(
+            encoder,
+            &scaled,
+            scaled.width(),
+            scaled.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
         Some(out)
     }
 }
 
-/// Swap channels 0 and 2 of every packed 4-byte pixel (RGBA ⇄ BGRA).
-pub fn swap_red_blue(pixels: &mut [u8]) {
+/// BGRA ↔ RGBA in place.
+fn swap_red_blue(pixels: &mut [u8]) {
     for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
-}
-
-pub enum Apply {
-    Dirty,
-    Resized,
-    Clipboard(String),
-    Bell,
-    Error(String),
-    Ignored,
 }
 
 #[cfg(test)]
@@ -186,85 +155,87 @@ mod tests {
     #[test]
     fn blit_and_copy() {
         let mut fb = Framebuffer::default();
-        fb.resize(4, 2);
-        let mut red = vec![0u8; 4 * 4];
-        for px in red.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[255, 0, 0, 255]);
-        }
+        fb.resize(4, 4);
+        let px = [10, 20, 30, 255];
         fb.blit(
-            &Rect {
-                x: 0,
-                y: 0,
-                width: 2,
-                height: 2,
+            Rect {
+                x: 1,
+                y: 1,
+                width: 1,
+                height: 1,
             },
-            &red,
+            &px,
         );
-        assert_eq!(&fb.pixels[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&fb.pixels[(4 + 1) * 4..(4 + 2) * 4], &px);
+
         fb.copy_rect(
             Rect {
                 x: 2,
-                y: 0,
-                width: 2,
-                height: 2,
+                y: 2,
+                width: 1,
+                height: 1,
             },
             Rect {
-                x: 0,
-                y: 0,
-                width: 2,
-                height: 2,
+                x: 1,
+                y: 1,
+                width: 1,
+                height: 1,
             },
         );
-        assert_eq!(&fb.pixels[8..12], &[255, 0, 0, 255]);
+        assert_eq!(&fb.pixels[(2 * 4 + 2) * 4..(2 * 4 + 3) * 4], &px);
     }
 
     #[test]
-    fn cursor_rect_is_not_painted() {
+    fn fill_rect_paints_in_place() {
         let mut fb = Framebuffer::default();
         fb.resize(4, 4);
-        let white = vec![255u8; 2 * 2 * 4];
-        let rect = Rect {
-            x: 1,
-            y: 1,
-            width: 2,
-            height: 2,
-        };
-        assert!(matches!(
-            fb.apply(VncEvent::SetCursor(rect, white)),
-            Apply::Ignored
-        ));
-        assert!(fb.pixels.iter().all(|&b| b == 0));
+        let px = [1, 2, 3, 255];
+        fb.fill_rect(
+            Rect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+            px,
+        );
+        assert_eq!(&fb.pixels[(4 + 1) * 4..(4 + 2) * 4], &px);
+        assert_eq!(&fb.pixels[(2 * 4 + 2) * 4..(2 * 4 + 3) * 4], &px);
+        assert_eq!(&fb.pixels[0..4], &[0, 0, 0, 0]);
     }
 
     #[test]
     fn oversized_rect_is_clipped() {
         let mut fb = Framebuffer::default();
-        fb.resize(4, 4);
-        let data = vec![9u8; 3 * 3 * 4];
+        fb.resize(2, 2);
+        let data = vec![0xaa; 4 * 4 * 4];
         fb.blit(
-            &Rect {
-                x: 2,
-                y: 2,
-                width: 3,
-                height: 3,
+            Rect {
+                x: 1,
+                y: 1,
+                width: 4,
+                height: 4,
             },
             &data,
         );
-        // Only the 2×2 corner inside the framebuffer is written.
-        assert_eq!(fb.pixels[(2 * 4 + 2) * 4], 9);
-        assert_eq!(fb.pixels[(3 * 4 + 3) * 4], 9);
-        assert_eq!(fb.pixels[(4 + 1) * 4], 0);
+        assert_eq!(&fb.pixels[(2 + 1) * 4..(2 + 2) * 4], &[0xaa; 4]);
     }
 
     #[test]
     fn thumbnail_swaps_back_to_rgba() {
         let mut fb = Framebuffer::default();
         fb.resize(2, 2);
-        // BGRA pure red.
-        for px in fb.pixels.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[0, 0, 255, 255]);
-        }
-        let png = fb.thumbnail_png(2).unwrap();
+        // BGRA red = [0, 0, 255, 255].
+        fb.blit(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            &[0, 0, 255, 255].repeat(4),
+        );
+        let png = fb.thumbnail_png(100).unwrap();
         let img = image::load_from_memory(&png).unwrap().into_rgba8();
         assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
     }

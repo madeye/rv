@@ -36,7 +36,6 @@ raw-window-handle = "0.6"
 gpui = { git = "https://github.com/zed-industries/zed", features = ["test-support"] }
 rv-session = { workspace = true, features = ["test-support"] }
 tempfile = "3"
-vnc.workspace = true
 
 [package.metadata.bundle]
 name = "RV"
