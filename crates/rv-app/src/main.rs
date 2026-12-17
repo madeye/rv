@@ -1,7 +1,12 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod actions;
 mod app;
 mod session_window;
 mod theme;
+
+#[cfg(windows)]
+mod tray;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,6 +24,30 @@ use crate::app::AddressBookApp;
 const DEFAULT_LOG_FILTER: &str = "info,gpui::text_system=error";
 
 fn main() {
+    // Windows gives the process main thread 1 MiB of stack. GPUI lays views out
+    // by recursion, so opening the new-connection form or a session window
+    // overflows it and the process exits (0xc000041d). macOS and Linux main
+    // threads are already 8 MiB, which is enough.
+    #[cfg(windows)]
+    {
+        std::thread::Builder::new()
+            .name("rv-ui".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run)
+            .expect("spawn ui thread")
+            .join()
+            .expect("ui thread panicked");
+    }
+    #[cfg(not(windows))]
+    run();
+}
+
+fn run() {
+    // A windows-subsystem process does not open a console when double-clicked.
+    // If a terminal launched us, attach to it so logs still show up there.
+    #[cfg(windows)]
+    attach_parent_console();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -27,10 +56,14 @@ fn main() {
         .init();
 
     let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    // The guard removes the notification-area icon after the GPUI loop returns.
+    #[cfg(windows)]
+    let _tray = tray::install();
     app.run(move |cx| {
         #[cfg(target_os = "macos")]
         macos_dock_icon::set();
 
+        cx.set_app_identity("io.github.madeye.rv", "RV");
         gpui_component::init(cx);
         bind_keys(cx);
 
@@ -38,7 +71,10 @@ fn main() {
         let mut options = TitleBar::window_options();
         options.window_bounds = Some(WindowBounds::Windowed(bounds));
         options.window_min_size = Some(size(px(800.), px(520.)));
-        options.app_id = Some("app.rv.viewer".into());
+        options.app_id = Some("io.github.madeye.rv".into());
+        if let Some(titlebar) = options.titlebar.as_mut() {
+            titlebar.title.get_or_insert_with(|| "RV".into());
+        }
 
         let connect_to = connect_target(std::env::args().skip(1));
 
@@ -120,6 +156,57 @@ mod macos_dock_icon {
             app.setApplicationIconImage(Some(&image));
         }
     }
+}
+
+/// Attach to the parent terminal, if there is one, and point unredirected
+/// stdout/stderr there.
+///
+/// `AttachConsole` does not redirect the standard handles. A GUI-subsystem
+/// process starts with null handles unless output was redirected by the caller,
+/// so logs would otherwise be discarded when `cargo run` launches the process.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use std::os::windows::io::AsRawHandle;
+
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+        fn GetStdHandle(std_handle: u32) -> isize;
+        fn SetStdHandle(std_handle: u32, handle: isize) -> i32;
+    }
+
+    let needs_redirect = |std_handle: u32| -> bool {
+        let current = unsafe { GetStdHandle(std_handle) };
+        current == 0 || current == INVALID_HANDLE_VALUE
+    };
+    let redirect_out = needs_redirect(STD_OUTPUT_HANDLE);
+    let redirect_err = needs_redirect(STD_ERROR_HANDLE);
+    if !redirect_out && !redirect_err {
+        return;
+    }
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+    }
+    let Ok(console) = std::fs::OpenOptions::new().write(true).open("CONOUT$") else {
+        return;
+    };
+    let handle = console.as_raw_handle() as isize;
+    unsafe {
+        if redirect_out {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        }
+        if redirect_err {
+            SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+    }
+    std::mem::forget(console);
 }
 
 /// `rv host[:display]` or `rv --connect host[:display]`.
