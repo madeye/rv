@@ -1,21 +1,22 @@
 use rv_core::QualityPreset;
-use vnc::VncEncoding;
 
-pub fn encodings_for(quality: QualityPreset) -> Vec<VncEncoding> {
+use crate::rfb::Encoding;
+
+pub fn encodings_for(quality: QualityPreset) -> Vec<Encoding> {
     let mut list = match quality {
-        QualityPreset::Best => vec![VncEncoding::Tight, VncEncoding::CopyRect],
-        QualityPreset::Fast => vec![VncEncoding::Zrle, VncEncoding::CopyRect],
+        QualityPreset::Best => vec![Encoding::Tight, Encoding::CopyRect],
+        QualityPreset::Fast => vec![Encoding::Zrle, Encoding::CopyRect],
         QualityPreset::Auto => vec![
-            VncEncoding::Tight,
-            VncEncoding::Zrle,
-            VncEncoding::Trle,
-            VncEncoding::CopyRect,
+            Encoding::Tight,
+            Encoding::Zrle,
+            Encoding::Trle,
+            Encoding::CopyRect,
         ],
     };
-    list.push(VncEncoding::DesktopSizePseudo);
-    // No `CursorPseudo`: the compositor has no local cursor layer, so the
-    // server must keep drawing the pointer into the framebuffer itself.
-    list.push(VncEncoding::Raw);
+    list.push(Encoding::DesktopSize);
+    // No `Cursor`: the compositor has no local cursor layer, so the server
+    // must keep drawing the pointer into the framebuffer itself.
+    list.push(Encoding::Raw);
     list
 }
 
@@ -31,9 +32,9 @@ mod tests {
             QualityPreset::Fast,
         ] {
             let e = encodings_for(q);
-            assert!(e.contains(&VncEncoding::Raw));
-            assert!(e.contains(&VncEncoding::DesktopSizePseudo));
-            assert!(!e.contains(&VncEncoding::CursorPseudo));
+            assert!(e.contains(&Encoding::Raw));
+            assert!(e.contains(&Encoding::DesktopSize));
+            assert!(!e.contains(&Encoding::Cursor));
         }
     }
 }

@@ -36,7 +36,21 @@ fn rfb_handshake(sock: &mut TcpStream, width: u16, height: u16, name: &[u8]) {
 }
 
 fn rfb_server_init(sock: &mut TcpStream, width: u16, height: u16, name: &[u8]) {
-    assert_eq!(read_exact(sock, 1), [1], "expected shared ClientInit");
+    rfb_server_init_expecting(sock, 1, width, height, name);
+}
+
+fn rfb_server_init_expecting(
+    sock: &mut TcpStream,
+    expected_client_init: u8,
+    width: u16,
+    height: u16,
+    name: &[u8],
+) {
+    assert_eq!(
+        read_exact(sock, 1),
+        [expected_client_init],
+        "unexpected ClientInit byte"
+    );
 
     write_u16(sock, width);
     write_u16(sock, height);
@@ -111,6 +125,14 @@ fn mock_rfb_messages(mut sock: TcpStream) -> bool {
                 let _ = read_exact(&mut sock, 3);
                 let len = u32::from_be_bytes(read_exact(&mut sock, 4).try_into().unwrap());
                 let _ = read_exact(&mut sock, len as usize);
+            }
+            0x0b | 0x15 => {
+                let _ = read_exact(&mut sock, 7);
+            }
+            0x21 => {
+                let _ = read_exact(&mut sock, 1);
+                let len = u16::from_be_bytes(read_exact(&mut sock, 2).try_into().unwrap());
+                let _ = read_exact(&mut sock, usize::from(len));
             }
             _ => break,
         }
@@ -296,6 +318,14 @@ fn flooding_rfb_server(mut sock: TcpStream, keys: mpsc::Sender<(u32, bool)>) {
                 let len = u32::from_be_bytes(read_exact(&mut sock, 4).try_into().unwrap());
                 let _ = read_exact(&mut sock, len as usize);
             }
+            0x0b | 0x15 => {
+                let _ = read_exact(&mut sock, 7);
+            }
+            0x21 => {
+                let _ = read_exact(&mut sock, 1);
+                let len = u16::from_be_bytes(read_exact(&mut sock, 2).try_into().unwrap());
+                let _ = read_exact(&mut sock, usize::from(len));
+            }
             _ => break,
         }
     }
@@ -377,7 +407,7 @@ fn key_events_are_not_starved_by_frame_updates() {
     let _ = server.join();
 }
 
-/// Exercises the complete session, including the adapter's replayed greeting.
+/// Exercises the complete ARD session handshake, framebuffer, and input.
 /// The mock decrypts the credentials before sending a successful SecurityResult.
 #[test]
 fn ard_authentication_frame_and_input() {
@@ -387,7 +417,7 @@ fn ard_authentication_frame_and_input() {
         let (mut sock, _) = listener.accept().unwrap();
         ard_server::authenticate(&mut sock, "test-user", "test-password").unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        rfb_server_init(&mut sock, 8, 8, b"ARD mock");
+        rfb_server_init_expecting(&mut sock, 0x81, 8, 8, b"ARD mock");
         assert!(
             mock_rfb_messages(sock),
             "expected framebuffer and both input types"
@@ -428,8 +458,7 @@ fn assert_ard_rejected(username: Option<&str>, password: Option<&str>, expected:
         let error = ard_server::authenticate(&mut sock, "test-user", "test-password").unwrap_err();
         if sent_credentials {
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-            // A rejected login must never be followed by ClientInit, even
-            // though vnc-rs's own None path ignores authentication failures.
+            // A rejected login must never be followed by ClientInit.
             let mut byte = [0];
             match sock.read(&mut byte) {
                 Ok(0) => {}
@@ -497,4 +526,252 @@ fn ard_missing_credentials_explain_mac_login_requirement() {
         None,
         "Mac requires a username and password",
     );
+}
+
+/// End-to-end single-connection Mac ARD clipboard test: the listener accepts
+/// exactly ONE TCP connection and verifies local->Mac `0x1f`, echo suppression,
+/// `PasteboardDataNeeded` resend, and Mac->local `0x14 -> 0x0b -> 0x1f` UTF-8.
+#[test]
+fn ard_single_connection_bidirectional_clipboard() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        // Accept exactly one connection: clipboard must never dial a second socket.
+        let (mut sock, _) = listener.accept().unwrap();
+        ard_server::authenticate(&mut sock, "test-user", "test-password").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        rfb_server_init_expecting(&mut sock, 0x81, 8, 8, b"ARD clip");
+
+        let mut saw_viewer_info = false;
+        let mut saw_auto_pasteboard = false;
+        let mut received_clips: Vec<String> = Vec::new();
+        let mut pointer_masks: Vec<u8> = Vec::new();
+        let mut asked_resend = false;
+        let mut sent_mac_changed = false;
+
+        loop {
+            let typ = read_exact(&mut sock, 1)[0];
+            match typ {
+                0 => {
+                    let _ = read_exact(&mut sock, 3 + 16);
+                }
+                2 => {
+                    let _ = read_exact(&mut sock, 1);
+                    let n = u16::from_be_bytes(read_exact(&mut sock, 2).try_into().unwrap());
+                    let _ = read_exact(&mut sock, n as usize * 4);
+                }
+                3 => {
+                    let _ = read_exact(&mut sock, 9);
+                    // Send one 8×8 Raw frame once so the session is ready.
+                    sock.write_all(&[0, 0]).unwrap();
+                    write_u16(&mut sock, 1);
+                    write_u16(&mut sock, 0);
+                    write_u16(&mut sock, 0);
+                    write_u16(&mut sock, 8);
+                    write_u16(&mut sock, 8);
+                    write_u32(&mut sock, 0);
+                    sock.write_all(&[0, 80, 200, 255].repeat(64)).unwrap();
+                }
+                5 => {
+                    let body = read_exact(&mut sock, 5);
+                    pointer_masks.push(body[0]);
+                }
+                0x21 => {
+                    let _ = read_exact(&mut sock, 1);
+                    let len = u16::from_be_bytes(read_exact(&mut sock, 2).try_into().unwrap());
+                    let _ = read_exact(&mut sock, usize::from(len));
+                    saw_viewer_info = true;
+                }
+                0x15 => {
+                    let body = read_exact(&mut sock, 7);
+                    assert_eq!(body[2], 1, "expected AutoPasteboard start");
+                    saw_auto_pasteboard = true;
+                }
+                0x1f => {
+                    let hdr = read_exact(&mut sock, 15);
+                    let comp_len = u32::from_be_bytes(hdr[11..15].try_into().unwrap()) as usize;
+                    let comp = read_exact(&mut sock, comp_len);
+                    let mut full = hdr;
+                    full.extend_from_slice(&comp);
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    let text = rt
+                        .block_on(async {
+                            let mut r: &[u8] = &full;
+                            crate::apple::read_clipboard(&mut r).await.unwrap()
+                        })
+                        .expect("expected UTF-8 pasteboard");
+                    received_clips.push(text);
+                    if !asked_resend {
+                        asked_resend = true;
+                        // Ask client to resend via PasteboardDataNeeded (status 3).
+                        sock.write_all(&[0x14, 0, 0, 4, 0, 0, 0, 3]).unwrap();
+                        sock.flush().unwrap();
+                    } else if !sent_mac_changed {
+                        sent_mac_changed = true;
+                        // Notify client that the Mac pasteboard changed (status 2).
+                        sock.write_all(&[0x14, 0, 0, 4, 0, 0, 0, 2]).unwrap();
+                        sock.flush().unwrap();
+                    }
+                }
+                0x0b => {
+                    let _ = read_exact(&mut sock, 7);
+                    // Reply with Mac's new UTF-8 clipboard.
+                    let frame = crate::apple::clipboard_send_text("来自 Mac 的中文").unwrap();
+                    sock.write_all(&frame).unwrap();
+                    sock.flush().unwrap();
+                    break;
+                }
+                other => panic!("unexpected client message 0x{other:02x}"),
+            }
+        }
+        assert!(saw_viewer_info);
+        assert!(saw_auto_pasteboard);
+        // RFB right (0x04) and middle (0x02) must be swapped on Apple 003.889.
+        assert_eq!(pointer_masks, vec![0x02, 0x00, 0x04, 0x00]);
+        assert_eq!(
+            received_clips,
+            vec![
+                "本地剪贴板 — hello".to_string(),
+                "本地剪贴板 — hello".to_string()
+            ]
+        );
+    });
+
+    let mut request = request_for(port);
+    request.username = Some("test-user".into());
+    request.password = Some("test-password".into());
+    let handle = SessionHandle::spawn(request);
+    assert!(
+        wait_for(&handle, Duration::from_secs(5), |e| matches!(
+            e,
+            SessionEvent::FrameReady { .. }
+        )),
+        "expected initial ARD desktop frame"
+    );
+
+    handle.pointer(2, 3, 0x04); // right down
+    handle.pointer(2, 3, 0x00); // right up
+    handle.pointer(2, 3, 0x02); // middle down
+    handle.pointer(2, 3, 0x00); // middle up
+    handle.copy_text("本地剪贴板 — hello".into());
+    assert!(
+        wait_for(&handle, Duration::from_secs(5), |e| matches!(
+            e,
+            SessionEvent::Clipboard(text) if text == "来自 Mac 的中文"
+        )),
+        "expected Mac clipboard over the same connection"
+    );
+    server.join().unwrap();
+    handle.close();
+}
+
+/// End-to-end VncAuth DES + standard Extended Clipboard round-trip over TCP.
+#[test]
+fn vnc_auth_and_extended_clipboard_round_trip() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.write_all(b"RFB 003.008\n").unwrap();
+        assert_eq!(read_exact(&mut sock, 12), b"RFB 003.008\n");
+        sock.write_all(&[1, 2]).unwrap(); // VncAuth
+        assert_eq!(read_exact(&mut sock, 1), [2]);
+        let challenge = [0x42u8; 16];
+        sock.write_all(&challenge).unwrap();
+        let got = read_exact(&mut sock, 16);
+        assert_eq!(got, crate::rfb::vnc_auth_response(&challenge, "s3cr3t"));
+        write_u32(&mut sock, 0); // SecurityResult OK
+        rfb_server_init(&mut sock, 4, 4, b"ext-clip");
+
+        let mut saw_ext_enc = false;
+        let mut sent_caps = false;
+        loop {
+            let typ = read_exact(&mut sock, 1)[0];
+            match typ {
+                0 => {
+                    let _ = read_exact(&mut sock, 3 + 16);
+                }
+                2 => {
+                    let _ = read_exact(&mut sock, 1);
+                    let n = u16::from_be_bytes(read_exact(&mut sock, 2).try_into().unwrap());
+                    for _ in 0..n {
+                        let enc = i32::from_be_bytes(read_exact(&mut sock, 4).try_into().unwrap());
+                        if enc == crate::Encoding::ExtendedClipboard.code() {
+                            saw_ext_enc = true;
+                        }
+                    }
+                    if !sent_caps {
+                        sent_caps = true;
+                        // Announce server Extended Clipboard CAPS (TEXT + CAPS/REQUEST/NOTIFY/PROVIDE).
+                        let flags: u32 = (1 << 0) | (1 << 24) | (1 << 25) | (1 << 27) | (1 << 28);
+                        sock.write_all(&[3, 0, 0, 0]).unwrap();
+                        sock.write_all(&(-8i32).to_be_bytes()).unwrap();
+                        sock.write_all(&flags.to_be_bytes()).unwrap();
+                        sock.write_all(&0u32.to_be_bytes()).unwrap();
+                        sock.flush().unwrap();
+                    }
+                }
+                3 => {
+                    let _ = read_exact(&mut sock, 9);
+                    // Send a 4×4 Raw frame.
+                    sock.write_all(&[0, 0]).unwrap();
+                    write_u16(&mut sock, 1);
+                    write_u16(&mut sock, 0);
+                    write_u16(&mut sock, 0);
+                    write_u16(&mut sock, 4);
+                    write_u16(&mut sock, 4);
+                    write_u32(&mut sock, 0);
+                    sock.write_all(&[1, 2, 3, 255].repeat(16)).unwrap();
+                    sock.flush().unwrap();
+                }
+                6 => {
+                    let _ = read_exact(&mut sock, 3);
+                    let raw_len = i32::from_be_bytes(read_exact(&mut sock, 4).try_into().unwrap());
+                    assert!(raw_len < 0, "expected extended clipboard message");
+                    let body = read_exact(&mut sock, raw_len.unsigned_abs() as usize);
+                    let flags = u32::from_be_bytes(body[0..4].try_into().unwrap());
+                    if flags & (1 << 27) != 0 {
+                        // Client NOTIFY -> server sends REQUEST
+                        sock.write_all(&[3, 0, 0, 0]).unwrap();
+                        sock.write_all(&(-4i32).to_be_bytes()).unwrap();
+                        sock.write_all(&((1u32 << 25) | 1).to_be_bytes()).unwrap();
+                        sock.flush().unwrap();
+                    } else if flags & (1 << 28) != 0 {
+                        // Client PROVIDE -> verify via our own parser and finish
+                        let mut full = vec![0u8, 0, 0];
+                        full.extend_from_slice(&raw_len.to_be_bytes());
+                        full.extend_from_slice(&body);
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .unwrap();
+                        let got = rt.block_on(async {
+                            let mut st = crate::clipboard::ClipboardState::new();
+                            let mut r: &[u8] = &full;
+                            st.read_server_cut_text(&mut r).await.unwrap()
+                        });
+                        assert_eq!(got, crate::clipboard::InboundCut::Text("hello 世界".into()));
+                        break;
+                    }
+                }
+                other => panic!("unexpected message {other}"),
+            }
+        }
+        assert!(saw_ext_enc);
+    });
+
+    let mut request = request_for(port);
+    request.password = Some("s3cr3t".into());
+    let handle = SessionHandle::spawn(request);
+    assert!(wait_for(&handle, Duration::from_secs(5), |e| matches!(
+        e,
+        SessionEvent::FrameReady { .. }
+    )));
+    // Wait briefly for CAPS exchange to settle, then send UTF-8 text.
+    thread::sleep(Duration::from_millis(50));
+    handle.copy_text("hello 世界".into());
+    server.join().unwrap();
+    handle.close();
 }
