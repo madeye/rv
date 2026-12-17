@@ -231,6 +231,20 @@ fn serve(sock: TcpStream) -> std::io::Result<()> {
                 let len = u32::from_be_bytes(read_exact(&mut sock, 4)?.try_into().unwrap());
                 let _ = read_exact(&mut sock, len as usize)?;
             }
+            // Apple ARD extended messages (ViewerInfo, AutoPasteboard, ClipboardFetch, ClipboardSend)
+            0x0b | 0x15 => {
+                let _ = read_exact(&mut sock, 7)?;
+            }
+            0x21 => {
+                let _ = read_exact(&mut sock, 1)?;
+                let len = u16::from_be_bytes(read_exact(&mut sock, 2)?.try_into().unwrap());
+                let _ = read_exact(&mut sock, usize::from(len))?;
+            }
+            0x1f => {
+                let hdr = read_exact(&mut sock, 15)?;
+                let comp = u32::from_be_bytes(hdr[11..15].try_into().unwrap()) as usize;
+                let _ = read_exact(&mut sock, comp)?;
+            }
             _ => break,
         }
     }

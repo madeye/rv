@@ -56,7 +56,6 @@ winresource = "0.1"
 gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
 rv-session = { workspace = true, features = ["test-support"] }
 tempfile = "3"
-vnc.workspace = true
 
 [package.metadata.bundle]
 name = "RV"

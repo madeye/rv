@@ -91,10 +91,10 @@ fn typed_keys(peer: &mut SessionTestPeer) -> Vec<(u32, bool)> {
     commands(peer)
         .into_iter()
         .map(|command| {
-            let SessionCommand::Input(vnc::X11Event::KeyEvent(event)) = command else {
+            let SessionCommand::Key { keysym, down } = command else {
                 panic!("unexpected command: {command:?}");
             };
-            (event.keycode, event.down)
+            (keysym, down)
         })
         .collect()
 }
@@ -140,10 +140,10 @@ fn offscreen_pointer_maps_to_framebuffer_and_releases_buttons(cx: &mut TestAppCo
     let pointers: Vec<_> = commands(&mut peer)
         .into_iter()
         .map(|command| {
-            let SessionCommand::Input(vnc::X11Event::PointerEvent(event)) = command else {
+            let SessionCommand::Pointer { x, y, buttons } = command else {
                 panic!("unexpected command: {command:?}");
             };
-            (event.position_x, event.position_y, event.bottons)
+            (x, y, buttons)
         })
         .collect();
     assert_eq!(pointers, [(400, 200, 0), (400, 200, 1), (400, 200, 0)]);
@@ -254,10 +254,10 @@ fn offscreen_keyboard_forwards_pairs_and_consumes_menu_shortcuts(cx: &mut TestAp
     let keys: Vec<_> = commands(&mut peer)
         .into_iter()
         .map(|command| {
-            let SessionCommand::Input(vnc::X11Event::KeyEvent(event)) = command else {
+            let SessionCommand::Key { keysym, down } = command else {
                 panic!("unexpected command: {command:?}");
             };
-            (event.keycode, event.down)
+            (keysym, down)
         })
         .collect();
     assert_eq!(keys, [(u32::from(b'a'), true), (u32::from(b'a'), false)]);
@@ -273,7 +273,7 @@ fn offscreen_sending_clipboard_forwards_text_that_is_not_latin1(cx: &mut TestApp
     let copied: Vec<_> = commands(&mut peer)
         .into_iter()
         .filter_map(|command| match command {
-            SessionCommand::Input(vnc::X11Event::CopyText(text)) => Some(text),
+            SessionCommand::CopyText(text) => Some(text),
             _ => None,
         })
         .collect();

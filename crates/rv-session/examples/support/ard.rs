@@ -28,8 +28,8 @@ pub fn authenticate(sock: &mut TcpStream, username: &str, password: &str) -> io:
     sock.write_all(b"RFB 003.889\n")?;
     let mut version = [0; 12];
     sock.read_exact(&mut version)?;
-    if &version != b"RFB 003.008\n" {
-        return Err(invalid("expected RFB 3.8 client version"));
+    if &version != b"RFB 003.889\n" && &version != b"RFB 003.008\n" {
+        return Err(invalid("expected RFB 3.889 or 3.8 client version"));
     }
     sock.write_all(&[4, 30, 33, 36, 35])?;
     let mut choice = [0];

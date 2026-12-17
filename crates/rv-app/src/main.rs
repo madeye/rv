@@ -274,7 +274,7 @@ mod tests {
     fn default_log_filter_silences_font_probe_warning_only() {
         assert!(!enabled("gpui::text_system", Level::WARN));
         assert!(enabled("gpui_component::theme::mono_font", Level::WARN));
-        assert!(enabled("vnc::client::connection", Level::INFO));
+        assert!(enabled("rv_session::session", Level::INFO));
         assert!(enabled("gpui::text_system", Level::ERROR));
     }
 }
