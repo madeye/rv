@@ -1,8 +1,8 @@
 use super::{Phase, SessionOptions, SessionView};
 use crate::actions::*;
 use gpui::{
-    AppContext, Bounds, Entity, Modifiers, MouseButton, MouseExitEvent, Pixels, TestAppContext,
-    VisualContext as _, VisualTestContext, point, px, size,
+    AppContext, Bounds, ClipboardItem, Entity, Modifiers, MouseButton, MouseExitEvent, Pixels,
+    TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
 };
 use rv_core::{ConnectRequest, ScaleMode};
 use rv_session::{SessionCommand, SessionEvent, SessionHandle, SessionTestPeer};
@@ -68,6 +68,15 @@ fn picture(view: &Entity<SessionView>, cx: &VisualTestContext) -> Bounds<Pixels>
 
 fn hidden(view: &Entity<SessionView>, cx: &VisualTestContext) -> bool {
     view.read_with(cx, |view, _| view.local_cursor.is_hidden())
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let bounds = cx.debug_bounds(selector).expect("button must be rendered");
+    assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
 }
 
 fn commands(peer: &mut SessionTestPeer) -> Vec<SessionCommand> {
@@ -210,6 +219,36 @@ fn offscreen_keyboard_forwards_pairs_and_consumes_menu_shortcuts(cx: &mut TestAp
         .collect();
     assert_eq!(keys, [(u32::from(b'a'), true), (u32::from(b'a'), false)]);
     view.read_with(cx, |view, _| assert!(!view.show_menu));
+}
+
+#[gpui::test]
+fn offscreen_sending_clipboard_forwards_text_that_is_not_latin1(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    cx.write_to_clipboard(ClipboardItem::new_string("你好 café".into()));
+    click(cx, "send-clipboard");
+    let copied: Vec<_> = commands(&mut peer)
+        .into_iter()
+        .filter_map(|command| match command {
+            SessionCommand::Input(vnc::X11Event::CopyText(text)) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["你好 café".to_string()]);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.status.as_ref(), "Clipboard sent")
+    });
+}
+
+#[gpui::test]
+fn offscreen_empty_clipboard_does_not_send(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    view.update(cx, |view, cx| view.send_clipboard(cx));
+    assert!(commands(&mut peer).is_empty());
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.status.as_ref(), "Clipboard is empty");
+    });
 }
 
 #[gpui::test]

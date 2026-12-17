@@ -591,16 +591,12 @@ impl SessionView {
         if self.view_only() || self.phase != Phase::Connected {
             return;
         }
-        if let Some(item) = cx.read_from_clipboard()
-            && let Some(text) = item.text()
-        {
-            if text.chars().any(|c| c as u32 > 255) {
-                self.status = "Clipboard not sent: RFB carries Latin-1 text only".into();
-                return;
-            }
-            self.handle.copy_text(text);
-            self.status = "Clipboard sent".into();
-        }
+        let Some(text) = clipboard_text(cx) else {
+            self.status = "Clipboard is empty".into();
+            return;
+        };
+        self.handle.copy_text(text);
+        self.status = "Clipboard sent".into();
     }
 
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -828,6 +824,7 @@ impl SessionView {
                         cx.notify();
                     }),
                 )
+                .debug_selector(|| "send-clipboard".into())
                 .disabled(!live),
             )
             .child(div().flex_1())
@@ -1527,6 +1524,90 @@ fn dest_rect(
             ((box_w - dw) * 0.5, (box_h - dh) * 0.5, dw, dh)
         }
     }
+}
+
+/// Text on the system clipboard.
+///
+/// GPUI's Windows reader walks every clipboard format and gives up when none
+/// of them is one it knows. A plain `CF_UNICODETEXT` request still succeeds
+/// in that case, including when Windows has to synthesize it from `CF_TEXT`.
+fn clipboard_text(cx: &App) -> Option<String> {
+    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    #[cfg(all(windows, not(test)))]
+    if let Some(text) = read_windows_clipboard_text()
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    None
+}
+
+#[cfg(all(windows, not(test)))]
+fn read_windows_clipboard_text() -> Option<String> {
+    use std::time::Duration;
+
+    use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+
+    // `CF_UNICODETEXT`. Requesting it also yields text Windows synthesized
+    // from `CF_TEXT`, which an enumeration of the owner's formats can miss.
+    const CF_UNICODETEXT: u32 = 13;
+
+    let mut opened = false;
+    for _ in 0..10 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if !opened {
+        tracing::warn!("clipboard: OpenClipboard failed");
+        return None;
+    }
+
+    struct CloseGuard;
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseClipboard() };
+        }
+    }
+    let _close = CloseGuard;
+    unsafe { clipboard_unicode_text(CF_UNICODETEXT) }
+}
+
+#[cfg(all(windows, not(test)))]
+unsafe fn clipboard_unicode_text(format: u32) -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    let handle = unsafe { GetClipboardData(format) }.ok()?;
+    if handle.0.is_null() {
+        return None;
+    }
+    let global = HGLOBAL(handle.0);
+    let ptr = unsafe { GlobalLock(global) };
+    if ptr.is_null() {
+        return None;
+    }
+    struct Unlock(HGLOBAL);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = GlobalUnlock(self.0);
+            }
+        }
+    }
+    let _unlock = Unlock(global);
+    let words = unsafe { GlobalSize(global) } / 2;
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, words) };
+    let end = slice.iter().position(|unit| *unit == 0).unwrap_or(words);
+    let text = String::from_utf16_lossy(&slice[..end]).replace("\r\n", "\n");
+    if text.is_empty() { None } else { Some(text) }
 }
 
 fn toolbar_sep() -> impl IntoElement {
