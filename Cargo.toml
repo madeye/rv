@@ -7,14 +7,18 @@ default-members = ["crates/rv-app"]
 edition = "2024"
 version = "0.2.0"
 license = "MIT"
-rust-version = "1.90"
+# Floor is 1.100: gpui-pre-macros 0.3.16 calls str::trim_prefix, which is
+# unstable through 1.99 (E0658) and stable in 1.100. Verified 2026-12-13.
+rust-version = "1.100"
 authors = ["Max Lv"]
 
 [workspace.dependencies]
 anyhow = "1"
 directories = "6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-keyring = { version = "3", features = ["apple-native", "sync-secret-service"] }
+# windows-native is required. Without it, keyring uses an in-memory mock on
+# Windows: set_password succeeds, then the secret dies with the Entry.
+keyring = { version = "3", features = ["apple-native", "sync-secret-service", "windows-native"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

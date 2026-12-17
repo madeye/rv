@@ -28,6 +28,19 @@ pub const XK_CAPS_LOCK: u32 = 0xffe5;
 pub const XK_F1: u32 = 0xffbe;
 pub const XK_SPACE: u32 = 0x0020;
 
+/// Added to a Unicode scalar that has no legacy X11 keysym (DeskVNC
+/// `codePointToKeysym`: values below `U+0100` are the keysym itself).
+pub const UNICODE_KEYSYM_OFFSET: u32 = 0x0100_0000;
+
+/// X11 keysym for one Unicode scalar.
+pub fn keysym_for_codepoint(cp: u32) -> u32 {
+    if cp < 0x100 {
+        cp
+    } else {
+        UNICODE_KEYSYM_OFFSET.wrapping_add(cp)
+    }
+}
+
 /// Ctrl, Alt, Delete — sent in that order for the toolbar action.
 pub const CAD_KEYSYMS: [u32; 3] = [XK_CONTROL_L, XK_ALT_L, XK_DELETE];
 
@@ -166,5 +179,13 @@ mod tests {
     #[test]
     fn shifted_digits() {
         assert_eq!(keysym_of("1", true), Some(u32::from(b'!')));
+    }
+
+    #[test]
+    fn unicode_keysym_keeps_latin1_and_offsets_the_rest() {
+        assert_eq!(keysym_for_codepoint(u32::from(b'a')), u32::from(b'a'));
+        assert_eq!(keysym_for_codepoint(0xE9), 0xE9);
+        assert_eq!(keysym_for_codepoint('你' as u32), 0x0100_4F60);
+        assert_eq!(keysym_for_codepoint(0x1_F600), 0x0101_F600);
     }
 }

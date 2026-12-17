@@ -1,8 +1,8 @@
 use super::{Phase, SessionOptions, SessionView};
 use crate::actions::*;
 use gpui::{
-    AppContext, Bounds, Entity, Modifiers, MouseButton, MouseExitEvent, Pixels, TestAppContext,
-    VisualTestContext, point, px, size,
+    AppContext, Bounds, ClipboardItem, Entity, EntityInputHandler as _, Modifiers, MouseButton,
+    MouseExitEvent, Pixels, TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
 };
 use rv_core::{ConnectRequest, ScaleMode};
 use rv_session::{SessionCommand, SessionEvent, SessionHandle, SessionTestPeer};
@@ -43,6 +43,7 @@ fn setup(
                     thumb_path: None,
                 },
                 handle,
+                0,
                 window,
                 cx,
             );
@@ -69,12 +70,64 @@ fn hidden(view: &Entity<SessionView>, cx: &VisualTestContext) -> bool {
     view.read_with(cx, |view, _| view.local_cursor.is_hidden())
 }
 
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let bounds = cx.debug_bounds(selector).expect("button must be rendered");
+    assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
 fn commands(peer: &mut SessionTestPeer) -> Vec<SessionCommand> {
     let mut commands = vec![];
     while let Ok(command) = peer.commands.try_recv() {
         commands.push(command);
     }
     commands
+}
+
+fn typed_keys(peer: &mut SessionTestPeer) -> Vec<(u32, bool)> {
+    commands(peer)
+        .into_iter()
+        .map(|command| {
+            let SessionCommand::Input(vnc::X11Event::KeyEvent(event)) = command else {
+                panic!("unexpected command: {command:?}");
+            };
+            (event.keycode, event.down)
+        })
+        .collect()
+}
+
+/// The focused input handler receives committed or marked text from the
+/// platform: `WM_CHAR` on Windows, `insertText:` on macOS.
+fn deliver_text_input(view: &Entity<SessionView>, cx: &mut VisualTestContext, text: &str) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.replace_text_in_range(None, text, window, cx)
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn mark_composition(view: &Entity<SessionView>, cx: &mut VisualTestContext, text: &str) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.replace_and_mark_text_in_range(None, text, None, window, cx)
+        });
+    });
+    cx.run_until_parked();
+}
+
+/// A real input method consumes the key, so the platform sends no text for it.
+/// GPUI's typing helper feeds the character back instead, which would make a
+/// composition look like committed text.
+fn press_key(cx: &mut VisualTestContext, key: &'static str) {
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
 }
 
 #[gpui::test]
@@ -209,4 +262,221 @@ fn offscreen_keyboard_forwards_pairs_and_consumes_menu_shortcuts(cx: &mut TestAp
         .collect();
     assert_eq!(keys, [(u32::from(b'a'), true), (u32::from(b'a'), false)]);
     view.read_with(cx, |view, _| assert!(!view.show_menu));
+}
+
+#[gpui::test]
+fn offscreen_sending_clipboard_forwards_text_that_is_not_latin1(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    cx.write_to_clipboard(ClipboardItem::new_string("你好 café".into()));
+    click(cx, "send-clipboard");
+    let copied: Vec<_> = commands(&mut peer)
+        .into_iter()
+        .filter_map(|command| match command {
+            SessionCommand::Input(vnc::X11Event::CopyText(text)) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["你好 café".to_string()]);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.status.as_ref(), "Clipboard sent")
+    });
+}
+
+#[gpui::test]
+fn offscreen_empty_clipboard_does_not_send(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    view.update(cx, |view, cx| view.send_clipboard(cx));
+    assert!(commands(&mut peer).is_empty());
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.status.as_ref(), "Clipboard is empty");
+    });
+}
+
+#[gpui::test]
+fn offscreen_composing_keys_stay_local_until_the_commit(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    press_key(cx, "a");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("a").unwrap(),
+    });
+    assert_eq!(
+        typed_keys(&mut peer),
+        [(u32::from(b'a'), true), (u32::from(b'a'), false)],
+        "a plain key must reach the remote"
+    );
+    mark_composition(&view, cx, "ni");
+    press_key(cx, "a");
+    assert!(
+        commands(&mut peer).is_empty(),
+        "pinyin must not be typed on the remote"
+    );
+    deliver_text_input(&view, cx, "你好");
+    let ni = rv_core::keysym_for_codepoint('你' as u32);
+    let hao = rv_core::keysym_for_codepoint('好' as u32);
+    assert_eq!(
+        typed_keys(&mut peer),
+        [(ni, true), (ni, false), (hao, true), (hao, false)]
+    );
+}
+
+#[gpui::test]
+fn offscreen_platform_text_is_typed_as_keysyms(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    deliver_text_input(&view, cx, "é");
+    assert_eq!(typed_keys(&mut peer), [(0xE9, true), (0xE9, false)]);
+}
+
+#[gpui::test]
+fn offscreen_losing_window_activation_clears_the_composition(cx: &mut TestAppContext) {
+    let (view, cx, _) = setup(cx, false);
+    mark_composition(&view, cx, "ni");
+    cx.deactivate_window();
+    view.read_with(cx, |view, _| assert!(view.ime_marked.is_none()));
+}
+
+#[gpui::test]
+fn offscreen_a_view_only_session_does_not_type_committed_text(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, true);
+    let _ = commands(&mut peer);
+    deliver_text_input(&view, cx, "你好");
+    assert!(commands(&mut peer).is_empty());
+}
+
+#[gpui::test]
+fn offscreen_a_dead_session_window_does_not_stick_the_machine(cx: &mut TestAppContext) {
+    let (view, cx, _peer) = setup(cx, false);
+    let key = super::SessionKey::new("example.test", 5900);
+    view.update(cx, |view, cx| {
+        let id = super::reserve_slot(&key);
+        view.slot_id = id;
+        super::attach_view(&key, id, cx.entity().downgrade());
+        let bogus = gpui::WindowHandle::<SessionView>::new(gpui::WindowId::from(u64::MAX)).into();
+        super::publish(&key, id, bogus);
+    });
+    cx.update(|_, app| {
+        assert!(super::activate_existing("example.test", 5900, app).is_none());
+    });
+    super::SESSIONS.with(|slots| {
+        assert!(
+            !slots.borrow().contains_key(&key),
+            "a dead window must clear the stale slot"
+        );
+    });
+}
+
+#[gpui::test]
+fn offscreen_closing_session_window_drops_view_and_releases_slot(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    let key = super::SessionKey::new("example.test", 5900);
+    let window = cx.window_handle();
+    let weak = view.downgrade();
+    view.update(cx, |view, cx| {
+        let id = super::reserve_slot(&key);
+        view.slot_id = id;
+        super::attach_view(&key, id, cx.entity().downgrade());
+        super::publish(&key, id, window);
+    });
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(
+        weak.upgrade().is_none(),
+        "the session registry must not keep a closed SessionView alive"
+    );
+    super::SESSIONS.with(|slots| {
+        assert!(
+            !slots.borrow().contains_key(&key),
+            "dropping SessionView must release its registry slot"
+        );
+    });
+    assert!(
+        commands(&mut peer)
+            .iter()
+            .any(|cmd| matches!(cmd, SessionCommand::Close)),
+        "closing the window must shut down the RFB worker"
+    );
+}
+
+#[gpui::test]
+fn offscreen_reopening_an_ended_session_refreshes_request_and_reconnects(cx: &mut TestAppContext) {
+    let (view, cx, _peer) = setup(cx, false);
+    let key = super::SessionKey::new("example.test", 5900);
+    let window = cx.window_handle();
+    view.update(cx, |view, cx| {
+        view.phase = Phase::Ended;
+        let id = super::reserve_slot(&key);
+        view.slot_id = id;
+        super::attach_view(&key, id, cx.entity().downgrade());
+        super::publish(&key, id, window);
+    });
+    // `activate_existing` must let the caller reload fresh credentials before
+    // reconnecting an ended session.
+    cx.cx.update(|app| {
+        assert!(super::activate_existing("example.test", 5900, app).is_none());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let ab = rv_core::AddressBook::load(rv_core::StorePaths::in_dir(dir.path().into())).unwrap();
+    let book = cx.update(|window, cx| {
+        cx.new(|cx| crate::app::AddressBookApp::with_book(ab, false, "Ready".into(), window, cx))
+    });
+    let mut updated = rv_core::Connection::new("Renamed desktop", "example.test", 5900);
+    updated.username = Some("new-user".into());
+    let req = ConnectRequest::from_connection(&updated, Some("new-secret".into()));
+    let outcome = cx.cx.update(|app| {
+        super::open(
+            req,
+            "Renamed desktop".into(),
+            SessionOptions {
+                scale: ScaleMode::Fit,
+                pin_toolbar: true,
+                menu_key: "f9".into(),
+                hide_shots: true,
+                thumb_path: None,
+            },
+            book,
+            app,
+        )
+    });
+    assert!(matches!(outcome, super::OpenResult::Reconnecting));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.phase, Phase::Connecting);
+        assert_eq!(view.title.as_ref(), "Renamed desktop");
+        assert_eq!(view.req.username.as_deref(), Some("new-user"));
+        assert_eq!(view.req.password.as_deref(), Some("new-secret"));
+        assert_eq!(view.menu_key.as_str(), "f9");
+    });
+    // Clean up the slot before `setup`'s test context exits.
+    view.update(cx, |view, _| {
+        super::release(&key, view.slot_id);
+        view.slot_id = 0;
+    });
+}
+
+#[gpui::test]
+fn offscreen_tab_is_forwarded_to_remote_instead_of_focusing_toolbar(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    for key in ["tab", "shift-tab"] {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+    }
+    assert_eq!(
+        typed_keys(&mut peer),
+        [
+            (rv_core::XK_TAB, true),
+            (rv_core::XK_TAB, false),
+            (rv_core::XK_TAB, true),
+            (rv_core::XK_TAB, false),
+        ],
+        "Tab and Shift+Tab must reach the remote session instead of moving focus to toolbar controls"
+    );
+    let still_focused = cx.update(|window, cx| view.read(cx).focus.is_focused(window));
+    assert!(still_focused, "SessionView must keep focus after Tab");
 }
