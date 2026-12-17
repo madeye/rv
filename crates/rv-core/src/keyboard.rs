@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 
-use crate::keysym::{XK_ALT_L, XK_CONTROL_L, XK_SUPER_L, keysym_of};
+use crate::keysym::{
+    XK_ALT_L, XK_CONTROL_L, XK_RETURN, XK_SUPER_L, XK_TAB, keysym_for_codepoint, keysym_of,
+};
 
 /// Latin-1 printable range accepted as RFB keysyms (RFC 6143 §7.5.4).
 fn latin1_printable(c: char) -> Option<u32> {
@@ -34,6 +36,53 @@ pub fn keysym_for_keystroke(key: &str, key_char: Option<&str>, shift: bool) -> O
         }
     }
     keysym_of(key, shift)
+}
+
+/// One press and one release per code point, in order.
+///
+/// A newline is Return, not keysym `0x0A`, which no server maps. CRLF is a
+/// single Return. Tab is Tab. Other control characters have no key and are
+/// skipped. Everything else uses [`keysym_for_codepoint`].
+pub fn keystrokes_for_text(text: &str) -> Vec<(u32, bool)> {
+    let mut out = Vec::new();
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        let was_cr = std::mem::replace(&mut prev_cr, ch == '\r');
+        let keysym = match ch {
+            '\r' => XK_RETURN,
+            '\n' if was_cr => continue,
+            '\n' => XK_RETURN,
+            '\t' => XK_TAB,
+            c if c.is_control() => continue,
+            c => keysym_for_codepoint(c as u32),
+        };
+        out.push((keysym, true));
+        out.push((keysym, false));
+    }
+    out
+}
+
+/// Whether this key belongs to the input method rather than the remote.
+///
+/// Ctrl, Alt and the platform key stay on the key path. While a composition
+/// is open, the remaining keys edit or confirm it. Before that, a plain
+/// printable key is yielded only when the Windows IME is in native mode, so
+/// the first pinyin letter is not also typed on the remote.
+pub fn ime_should_take_key(
+    composing: bool,
+    control: bool,
+    alt: bool,
+    platform: bool,
+    printable: bool,
+    ime_native: bool,
+) -> bool {
+    if control || alt || platform {
+        return false;
+    }
+    if composing {
+        return true;
+    }
+    printable && ime_native
 }
 
 fn is_modifier_name(key: &str) -> bool {
@@ -230,5 +279,70 @@ mod tests {
             vec![(b'A' as u32, true)]
         );
         assert_eq!(kb.key_up("a"), vec![(b'A' as u32, false)]);
+    }
+
+    #[test]
+    fn committed_text_is_a_press_and_release_per_code_point() {
+        let ni = keysym_for_codepoint('你' as u32);
+        let hao = keysym_for_codepoint('好' as u32);
+        assert_eq!(
+            keystrokes_for_text("你好"),
+            vec![(ni, true), (ni, false), (hao, true), (hao, false)]
+        );
+        assert_eq!(
+            keystrokes_for_text("a\r\nb\nc\t"),
+            vec![
+                (u32::from(b'a'), true),
+                (u32::from(b'a'), false),
+                (XK_RETURN, true),
+                (XK_RETURN, false),
+                (u32::from(b'b'), true),
+                (u32::from(b'b'), false),
+                (XK_RETURN, true),
+                (XK_RETURN, false),
+                (u32::from(b'c'), true),
+                (u32::from(b'c'), false),
+                (XK_TAB, true),
+                (XK_TAB, false),
+            ]
+        );
+        assert!(keystrokes_for_text("").is_empty());
+        assert!(keystrokes_for_text("\u{1}\u{7}").is_empty());
+        assert_eq!(
+            keystrokes_for_text("\r\n\n"),
+            vec![
+                (XK_RETURN, true),
+                (XK_RETURN, false),
+                (XK_RETURN, true),
+                (XK_RETURN, false),
+            ]
+        );
+        assert_eq!(
+            keystrokes_for_text("\r\u{7}\n"),
+            vec![
+                (XK_RETURN, true),
+                (XK_RETURN, false),
+                (XK_RETURN, true),
+                (XK_RETURN, false),
+            ]
+        );
+        assert!(
+            keystrokes_for_text("\n")
+                .iter()
+                .all(|(ks, _)| *ks == XK_RETURN)
+        );
+    }
+
+    #[test]
+    fn chords_stay_on_the_key_path_and_composition_takes_the_rest() {
+        assert!(!ime_should_take_key(true, true, false, false, true, true));
+        assert!(!ime_should_take_key(
+            false, false, false, false, true, false
+        ));
+        assert!(ime_should_take_key(false, false, false, false, true, true));
+        assert!(ime_should_take_key(true, false, false, false, false, false));
+        assert!(!ime_should_take_key(
+            false, false, false, false, false, true
+        ));
     }
 }

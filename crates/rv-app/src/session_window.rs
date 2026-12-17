@@ -16,7 +16,10 @@ use gpui_component::{
 use image::{ImageBuffer, Rgba};
 use smallvec::SmallVec;
 
-use rv_core::{CAD_KEYSYMS, ConnectRequest, Keyboard, ScaleMode, XK_ALT_L, XK_CONTROL_L};
+use rv_core::{
+    CAD_KEYSYMS, ConnectRequest, Keyboard, ScaleMode, XK_ALT_L, XK_CONTROL_L, ime_should_take_key,
+    keystrokes_for_text,
+};
 use rv_session::{SessionEvent, SessionHandle};
 
 use crate::actions::*;
@@ -295,6 +298,9 @@ pub struct SessionView {
     /// in by a probe element so pointer mapping never guesses chrome sizes.
     image_box: Rc<Cell<Bounds<Pixels>>>,
     keys: Keyboard,
+    /// Marked text the input method has not committed. Absent means the next
+    /// key is not part of a composition.
+    ime_marked: Option<String>,
     focus: FocusHandle,
     canvas_hovered: bool,
     pointer_in_window: bool,
@@ -379,6 +385,7 @@ impl SessionView {
             error: None,
             image_box: Rc::new(Cell::new(Bounds::default())),
             keys: Keyboard::new(),
+            ime_marked: None,
             focus,
             canvas_hovered: false,
             pointer_in_window: true,
@@ -388,6 +395,10 @@ impl SessionView {
     }
 
     fn update_local_cursor(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        // A composition cannot survive losing the element or the window.
+        if !self.focus.is_focused(window) || !window.is_window_active() {
+            self.ime_marked = None;
+        }
         // The server paints its pointer into the framebuffer. Only hide ours
         // over the live picture; letterboxing and local controls keep a cursor.
         let hidden = self.phase == Phase::Connected
@@ -439,6 +450,7 @@ impl SessionView {
                     self.status = e.into();
                 }
                 SessionEvent::Disconnected => {
+                    self.ime_marked = None;
                     self.local_cursor.set_hidden(false);
                     if self.error.is_none() {
                         self.status = "Disconnected".into();
@@ -645,6 +657,7 @@ impl SessionView {
         self.buttons = 0;
         self.last_generation = 0;
         self.keys = Keyboard::new();
+        self.ime_marked = None;
         if let Some(old) = self.render_image.take() {
             cx.drop_image(old, None);
         }
@@ -680,6 +693,9 @@ impl SessionView {
             self.show_menu = false;
             cx.notify();
             self.consume_key(window, cx);
+            return;
+        }
+        if self.yield_key_to_ime(event, window) {
             return;
         }
         let mods = event.keystroke.modifiers;
@@ -1336,11 +1352,18 @@ impl Render for SessionView {
             .track_focus(&self.focus)
             .child({
                 let focus = self.focus.clone();
+                let view = cx.entity().downgrade();
                 canvas(
-                    |_, _, _| (),
-                    move |_, _, window, cx| {
-                        disable_platform_ime(window);
-                        window.handle_input(&focus, DisabledIme, cx);
+                    |bounds, _, _| bounds,
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus,
+                            SessionInputHandler {
+                                view: view.clone(),
+                                bounds,
+                            },
+                            cx,
+                        );
                     },
                 )
                 .w(px(0.))
@@ -1660,80 +1683,182 @@ fn menu_item(
         .on_click(on_click)
 }
 
-/// Platform IME client that refuses composition and committed text.
-///
-/// VNC needs raw key down/up, not composed characters from an input method.
-struct DisabledIme;
+fn accepts_typing(phase: Phase, view_only: bool) -> bool {
+    phase == Phase::Connected && !view_only
+}
 
-impl InputHandler for DisabledIme {
-    fn selected_text_range(
-        &mut self,
-        _: bool,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<UTF16Selection> {
-        None
+impl SessionView {
+    fn accepts_typing(&self) -> bool {
+        accepts_typing(self.phase, self.view_only())
     }
 
-    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-        None
+    /// Leave this key for the input method. Not consuming it matters on
+    /// Windows: a handled key skips `TranslateMessage`, and the IME never
+    /// sees the letter.
+    fn yield_key_to_ime(&self, event: &KeyDownEvent, window: &Window) -> bool {
+        if !self.accepts_typing() {
+            return false;
+        }
+        let mods = &event.keystroke.modifiers;
+        let printable = event
+            .keystroke
+            .key_char
+            .as_ref()
+            .is_some_and(|text| !text.is_empty() && text.chars().all(|ch| !ch.is_control()));
+        ime_should_take_key(
+            self.ime_marked.is_some(),
+            mods.control,
+            mods.alt,
+            mods.platform,
+            printable,
+            ime_native_mode(window),
+        )
+    }
+
+    fn type_committed_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.send_keys(keystrokes_for_text(text));
+    }
+
+    fn caret_origin(&self, window: &Window) -> Point<Pixels> {
+        let mouse = window.mouse_position();
+        let picture = self.image_box.get();
+        if picture.contains(&mouse) {
+            mouse
+        } else if picture.size.width > px(0.) && picture.size.height > px(0.) {
+            picture.center()
+        } else {
+            mouse
+        }
+    }
+}
+
+/// Bridges GPUI's `InputHandler` to `SessionView` via a weak handle so the
+/// platform window's input handler cannot keep a closed session alive, and
+/// disables macOS press-and-hold so holding a key auto-repeats instead of
+/// opening the accent picker.
+struct SessionInputHandler {
+    view: WeakEntity<SessionView>,
+    bounds: Bounds<Pixels>,
+}
+
+impl InputHandler for SessionInputHandler {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.view
+            .update(cx, |view, cx| {
+                view.selected_text_range(ignore_disabled_input, window, cx)
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.view
+            .update(cx, |view, cx| view.marked_text_range(window, cx))
+            .ok()
+            .flatten()
     }
 
     fn text_for_range(
         &mut self,
-        _: Range<usize>,
-        _: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut App,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Option<String> {
-        None
+        self.view
+            .update(cx, |view, cx| {
+                view.text_for_range(range_utf16, adjusted_range, window, cx)
+            })
+            .ok()
+            .flatten()
     }
 
     fn replace_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
-        _: &str,
-        _: &mut Window,
-        _: &mut App,
+        replacement_range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
     ) {
+        let _ = self.view.update(cx, |view, cx| {
+            view.replace_text_in_range(replacement_range, text, window, cx)
+        });
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
-        _: &str,
-        _: Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut App,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
     ) {
+        let _ = self.view.update(cx, |view, cx| {
+            view.replace_and_mark_text_in_range(
+                range_utf16,
+                new_text,
+                new_selected_range,
+                window,
+                cx,
+            )
+        });
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        let _ = self
+            .view
+            .update(cx, |view, cx| view.unmark_text(window, cx));
+    }
 
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
-        _: &mut Window,
-        _: &mut App,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        None
+        let bounds = self.bounds;
+        self.view
+            .update(cx, |view, cx| {
+                view.bounds_for_range(range_utf16, bounds, window, cx)
+            })
+            .ok()
+            .flatten()
     }
 
     fn character_index_for_point(
         &mut self,
-        _: Point<Pixels>,
-        _: &mut Window,
-        _: &mut App,
+        point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Option<usize> {
-        None
+        self.view
+            .update(cx, |view, cx| {
+                view.character_index_for_point(point, window, cx)
+            })
+            .ok()
+            .flatten()
     }
 
-    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
-        false
+    fn element_bounds(&mut self, _: &mut Window, _: &mut App) -> Option<Bounds<Pixels>> {
+        Some(self.bounds)
     }
 
-    fn prefers_ime_for_printable_keys(&mut self, _: &mut Window, _: &mut App) -> bool {
-        false
+    fn accepts_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.view
+            .update(cx, |view, cx| view.accepts_text_input(window, cx))
+            .unwrap_or(false)
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.accepts_text_input(window, cx)
     }
 
     fn apple_press_and_hold_enabled(&mut self) -> bool {
@@ -1741,8 +1866,140 @@ impl InputHandler for DisabledIme {
     }
 }
 
-fn disable_platform_ime(window: &Window) {
-    macos_ime::disable(window);
+impl EntityInputHandler for SessionView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let marked = self.ime_marked.as_deref()?;
+        utf16_slice(marked, range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.ime_marked.as_deref().map(utf16_len).unwrap_or(0);
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let marked = self.ime_marked.as_deref()?;
+        Some(0..utf16_len(marked))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.ime_marked = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.ime_marked = None;
+        self.type_committed_text(text);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.ime_marked = if new_text.is_empty() {
+            None
+        } else {
+            Some(new_text.to_string())
+        };
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds {
+            origin: self.caret_origin(window),
+            size: size(px(1.), px(20.)),
+        })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
+    }
+
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.accepts_typing()
+    }
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn utf16_slice(text: &str, range: Range<usize>) -> Option<String> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if range.start > range.end || range.end > units.len() {
+        return None;
+    }
+    String::from_utf16(&units[range]).ok()
+}
+
+/// `true` when the Windows IME is open in its native (Chinese) mode.
+/// Tests never ask the system IME: a machine left in that mode would swallow
+/// the letter the keyboard test expects to forward.
+#[cfg(all(windows, not(test)))]
+fn ime_native_mode(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::Ime::{
+        IME_CMODE_NATIVE, IME_CONVERSION_MODE, ImmGetContext, ImmGetConversionStatus,
+        ImmGetOpenStatus, ImmReleaseContext,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut _);
+    unsafe {
+        let ctx = ImmGetContext(hwnd);
+        if ctx.is_invalid() {
+            return false;
+        }
+        let open = ImmGetOpenStatus(ctx).as_bool();
+        let mut mode = IME_CONVERSION_MODE::default();
+        let known = ImmGetConversionStatus(ctx, Some(&mut mode), None).as_bool();
+        let _ = ImmReleaseContext(hwnd, ctx);
+        open && known && mode.contains(IME_CMODE_NATIVE)
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn ime_native_mode(_: &Window) -> bool {
+    false
 }
 
 mod local_cursor {
@@ -1819,45 +2076,6 @@ mod local_cursor {
 
 #[cfg(test)]
 mod ui_tests;
-
-#[cfg(target_os = "macos")]
-mod macos_ime {
-    use gpui::Window;
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSArray, NSString};
-    use raw_window_handle::RawWindowHandle;
-
-    pub fn disable(window: &Window) {
-        let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-            return;
-        };
-        let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
-        if view.is_null() {
-            return;
-        }
-        unsafe {
-            let view = &*view;
-            let ctx: *mut AnyObject = msg_send![view, inputContext];
-            if ctx.is_null() {
-                return;
-            }
-            let ctx = &*ctx;
-            // Empty locale list: no input sources, so CJK/dead-key IMEs cannot attach.
-            let empty = NSArray::<NSString>::new();
-            let _: () = msg_send![ctx, setAllowedInputSourceLocales: &*empty];
-            let _: () = msg_send![ctx, discardMarkedText];
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod macos_ime {
-    pub fn disable(_window: &gpui::Window) {}
-}
 
 #[cfg(test)]
 mod session_registry {

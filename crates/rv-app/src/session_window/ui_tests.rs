@@ -1,8 +1,8 @@
 use super::{Phase, SessionOptions, SessionView};
 use crate::actions::*;
 use gpui::{
-    AppContext, Bounds, ClipboardItem, Entity, Modifiers, MouseButton, MouseExitEvent, Pixels,
-    TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
+    AppContext, Bounds, ClipboardItem, Entity, EntityInputHandler as _, Modifiers, MouseButton,
+    MouseExitEvent, Pixels, TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
 };
 use rv_core::{ConnectRequest, ScaleMode};
 use rv_session::{SessionCommand, SessionEvent, SessionHandle, SessionTestPeer};
@@ -85,6 +85,49 @@ fn commands(peer: &mut SessionTestPeer) -> Vec<SessionCommand> {
         commands.push(command);
     }
     commands
+}
+
+fn typed_keys(peer: &mut SessionTestPeer) -> Vec<(u32, bool)> {
+    commands(peer)
+        .into_iter()
+        .map(|command| {
+            let SessionCommand::Input(vnc::X11Event::KeyEvent(event)) = command else {
+                panic!("unexpected command: {command:?}");
+            };
+            (event.keycode, event.down)
+        })
+        .collect()
+}
+
+/// The focused input handler receives committed or marked text from the
+/// platform: `WM_CHAR` on Windows, `insertText:` on macOS.
+fn deliver_text_input(view: &Entity<SessionView>, cx: &mut VisualTestContext, text: &str) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.replace_text_in_range(None, text, window, cx)
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn mark_composition(view: &Entity<SessionView>, cx: &mut VisualTestContext, text: &str) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.replace_and_mark_text_in_range(None, text, None, window, cx)
+        });
+    });
+    cx.run_until_parked();
+}
+
+/// A real input method consumes the key, so the platform sends no text for it.
+/// GPUI's typing helper feeds the character back instead, which would make a
+/// composition look like committed text.
+fn press_key(cx: &mut VisualTestContext, key: &'static str) {
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
 }
 
 #[gpui::test]
@@ -249,6 +292,58 @@ fn offscreen_empty_clipboard_does_not_send(cx: &mut TestAppContext) {
     view.read_with(cx, |view, _| {
         assert_eq!(view.status.as_ref(), "Clipboard is empty");
     });
+}
+
+#[gpui::test]
+fn offscreen_composing_keys_stay_local_until_the_commit(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    press_key(cx, "a");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("a").unwrap(),
+    });
+    assert_eq!(
+        typed_keys(&mut peer),
+        [(u32::from(b'a'), true), (u32::from(b'a'), false)],
+        "a plain key must reach the remote"
+    );
+    mark_composition(&view, cx, "ni");
+    press_key(cx, "a");
+    assert!(
+        commands(&mut peer).is_empty(),
+        "pinyin must not be typed on the remote"
+    );
+    deliver_text_input(&view, cx, "你好");
+    let ni = rv_core::keysym_for_codepoint('你' as u32);
+    let hao = rv_core::keysym_for_codepoint('好' as u32);
+    assert_eq!(
+        typed_keys(&mut peer),
+        [(ni, true), (ni, false), (hao, true), (hao, false)]
+    );
+}
+
+#[gpui::test]
+fn offscreen_platform_text_is_typed_as_keysyms(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+    deliver_text_input(&view, cx, "é");
+    assert_eq!(typed_keys(&mut peer), [(0xE9, true), (0xE9, false)]);
+}
+
+#[gpui::test]
+fn offscreen_losing_window_activation_clears_the_composition(cx: &mut TestAppContext) {
+    let (view, cx, _) = setup(cx, false);
+    mark_composition(&view, cx, "ni");
+    cx.deactivate_window();
+    view.read_with(cx, |view, _| assert!(view.ime_marked.is_none()));
+}
+
+#[gpui::test]
+fn offscreen_a_view_only_session_does_not_type_committed_text(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, true);
+    let _ = commands(&mut peer);
+    deliver_text_input(&view, cx, "你好");
+    assert!(commands(&mut peer).is_empty());
 }
 
 #[gpui::test]

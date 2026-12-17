@@ -31,17 +31,18 @@ gpui-kit-assets = "0.13"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSCursor", "NSImage"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSString"] }
-raw-window-handle = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
 
 # Same `windows` major as gpui-pre-windows, so Cargo unifies one copy.
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
