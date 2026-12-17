@@ -8,6 +8,7 @@ mod theme;
 #[cfg(windows)]
 mod tray;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -16,6 +17,27 @@ use gpui_component::{Root, TitleBar};
 
 use crate::actions::*;
 use crate::app::AddressBookApp;
+
+gpui_kit_assets::icon_assets!(ExtraIcons, [Clipboard, ClipboardCopy, ClipboardPaste]);
+
+/// Default GPUI Component icon bundle plus the clipboard icons used in the
+/// session toolbar and menu.
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit_assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = gpui_kit_assets::Assets.list(path)?;
+        items.extend(ExtraIcons.list(path)?);
+        Ok(items)
+    }
+}
 
 /// GPUI Kit probes for an installed monospace font at start-up by resolving
 /// a family that cannot exist, and the Windows text system warns for every
@@ -55,7 +77,7 @@ fn run() {
         )
         .init();
 
-    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    let app = gpui_platform::application().with_assets(AppAssets);
     // The guard removes the notification-area icon after the GPUI loop returns.
     #[cfg(windows)]
     let _tray = tray::install();
@@ -276,5 +298,22 @@ mod tests {
         assert!(enabled("gpui_component::theme::mono_font", Level::WARN));
         assert!(enabled("rv_session::session", Level::INFO));
         assert!(enabled("gpui::text_system", Level::ERROR));
+    }
+
+    #[test]
+    fn app_assets_load_default_and_clipboard_icons() {
+        use gpui::AssetSource as _;
+        for icon in [
+            gpui_kit_assets::IconName::Copy,
+            gpui_kit_assets::IconName::Clipboard,
+            gpui_kit_assets::IconName::ClipboardCopy,
+            gpui_kit_assets::IconName::ClipboardPaste,
+        ] {
+            let path = icon.path();
+            assert!(
+                super::AppAssets.load(&path).unwrap().is_some(),
+                "missing bundled icon asset: {path}"
+            );
+        }
     }
 }

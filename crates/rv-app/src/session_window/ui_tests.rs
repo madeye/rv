@@ -480,3 +480,96 @@ fn offscreen_tab_is_forwarded_to_remote_instead_of_focusing_toolbar(cx: &mut Tes
     let still_focused = cx.update(|window, cx| view.read(cx).focus.is_focused(window));
     assert!(still_focused, "SessionView must keep focus after Tab");
 }
+
+#[gpui::test]
+fn offscreen_copy_and_paste_buttons_adapt_to_remote_platform(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+
+    // Standard RFB remote -> Ctrl+C / Ctrl+V
+    click(cx, "remote-copy");
+    assert_eq!(
+        typed_keys(&mut peer),
+        [
+            (rv_core::XK_CONTROL_L, true),
+            (u32::from(b'c'), true),
+            (u32::from(b'c'), false),
+            (rv_core::XK_CONTROL_L, false),
+        ]
+    );
+
+    cx.write_to_clipboard(ClipboardItem::new_string("paste-me".into()));
+    click(cx, "remote-paste");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    cx.run_until_parked();
+    assert_eq!(
+        commands(&mut peer),
+        [
+            SessionCommand::CopyText("paste-me".into()),
+            SessionCommand::Key {
+                keysym: rv_core::XK_CONTROL_L,
+                down: true,
+            },
+            SessionCommand::Key {
+                keysym: u32::from(b'v'),
+                down: true,
+            },
+            SessionCommand::Key {
+                keysym: u32::from(b'v'),
+                down: false,
+            },
+            SessionCommand::Key {
+                keysym: rv_core::XK_CONTROL_L,
+                down: false,
+            },
+        ]
+    );
+
+    // Mac remote (RFB 003.889) -> Cmd+C / Cmd+V
+    peer.events.send(SessionEvent::RemoteApple).unwrap();
+    view.update(cx, |view, cx| view.pump(cx));
+    cx.run_until_parked();
+
+    click(cx, "remote-copy");
+    assert_eq!(
+        typed_keys(&mut peer),
+        [
+            (rv_core::XK_SUPER_L, true),
+            (u32::from(b'c'), true),
+            (u32::from(b'c'), false),
+            (rv_core::XK_SUPER_L, false),
+        ]
+    );
+
+    click(cx, "remote-paste");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    cx.run_until_parked();
+    assert_eq!(
+        commands(&mut peer),
+        [
+            SessionCommand::CopyText("paste-me".into()),
+            SessionCommand::Key {
+                keysym: rv_core::XK_SUPER_L,
+                down: true,
+            },
+            SessionCommand::Key {
+                keysym: u32::from(b'v'),
+                down: true,
+            },
+            SessionCommand::Key {
+                keysym: u32::from(b'v'),
+                down: false,
+            },
+            SessionCommand::Key {
+                keysym: rv_core::XK_SUPER_L,
+                down: false,
+            },
+        ]
+    );
+
+    // Clicking toolbar buttons must return focus to the session view.
+    let still_focused = cx.update(|window, cx| view.read(cx).focus.is_focused(window));
+    assert!(still_focused);
+}

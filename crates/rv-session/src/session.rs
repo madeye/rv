@@ -30,6 +30,7 @@ const INPUT_DRAIN_RECT_STRIDE: u16 = 16;
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Status(String),
+    RemoteApple,
     Connected { width: u16, height: u16 },
     FrameReady { generation: u64 },
     Clipboard(String),
@@ -290,6 +291,8 @@ struct Established {
     transport: RfbTransport,
     width: u16,
     height: u16,
+    /// `true` when the server greeted with `RFB 003.889\n` (macOS Screen Sharing).
+    is_apple_server: bool,
     /// `true` when we echoed `RFB 003.889\n` to Apple Screen Sharing (so
     /// pointer button bits 1/2 are swapped and Apple aux frames may arrive).
     apple_wire: bool,
@@ -454,6 +457,7 @@ async fn connect(
         transport,
         width,
         height,
+        is_apple_server: is_apple_banner,
         apple_wire,
         apple_enhanced,
     })
@@ -487,6 +491,9 @@ async fn session_loop(
     {
         let mut guard = fb.lock().expect("framebuffer lock");
         guard.resize(established.width, established.height);
+    }
+    if established.is_apple_server {
+        send(SessionEvent::RemoteApple);
     }
     if established.width > 0 && established.height > 0 {
         send(SessionEvent::Connected {
