@@ -7,7 +7,9 @@ default-members = ["crates/rv-app"]
 edition = "2024"
 version = "0.2.0"
 license = "MIT"
-rust-version = "1.90"
+# Floor is 1.100: gpui-pre-macros 0.3.16 calls str::trim_prefix, which is
+# unstable through 1.99 (E0658) and stable in 1.100. Verified 2026-12-13.
+rust-version = "1.100"
 authors = ["Max Lv"]
 
 [workspace.dependencies]

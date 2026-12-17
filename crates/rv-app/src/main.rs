@@ -10,17 +10,23 @@ use gpui::*;
 use gpui_component::{Root, TitleBar};
 
 use crate::actions::*;
-use crate::app::{AddressBookApp, WindowRoot};
+use crate::app::AddressBookApp;
+
+/// GPUI Kit probes for an installed monospace font at start-up by resolving
+/// a family that cannot exist, and the Windows text system warns for every
+/// font it fails to load, although the fallback it then uses is by design.
+/// Keep those warnings out of the default output; `RUST_LOG` overrides this.
+const DEFAULT_LOG_FILTER: &str = "info,gpui::text_system=error";
 
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)),
         )
         .init();
 
-    let app = gpui_platform::application().with_assets(gpui_component_assets::Assets);
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
     app.run(move |cx| {
         #[cfg(target_os = "macos")]
         macos_dock_icon::set();
@@ -44,10 +50,10 @@ fn main() {
                     move |window, cx| {
                         let book = cx.new(|cx| AddressBookApp::new(window, cx));
                         *slot.borrow_mut() = Some(book.clone());
-                        let shell = cx.new(|_| WindowRoot::new(book));
-                        cx.new(|cx| Root::new(shell, window, cx))
+                        cx.new(|cx| Root::new(book, window, cx))
                     }
                 })
+                .await
                 .expect("open address book");
             // Connect only after the window has painted: loading the saved
             // password may pop a modal Keychain prompt, and the user should
@@ -127,4 +133,51 @@ fn connect_target(mut args: impl Iterator<Item = String>) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: the `gpui::*` glob would shadow `#[test]`.
+    use super::DEFAULT_LOG_FILTER;
+    use tracing::{
+        Callsite, Level, Metadata, Subscriber, callsite::Identifier, field::FieldSet,
+        metadata::Kind,
+    };
+    use tracing_subscriber::{EnvFilter, layer::SubscriberExt};
+
+    /// A field set needs a callsite identity; the filter never reads the
+    /// callsite's metadata, only the pointer.
+    struct TestCallsite;
+
+    impl Callsite for TestCallsite {
+        fn set_interest(&self, _: tracing::subscriber::Interest) {}
+
+        fn metadata(&self) -> &Metadata<'_> {
+            unreachable!("the filter only reads the callsite identity")
+        }
+    }
+
+    fn enabled(target: &'static str, level: Level) -> bool {
+        static CALLSITE: TestCallsite = TestCallsite;
+        let subscriber = tracing_subscriber::registry().with(EnvFilter::new(DEFAULT_LOG_FILTER));
+        let metadata = Metadata::new(
+            "event",
+            target,
+            level,
+            Some("main.rs"),
+            Some(1),
+            None,
+            FieldSet::new(&[], Identifier(&CALLSITE)),
+            Kind::EVENT,
+        );
+        subscriber.enabled(&metadata)
+    }
+
+    #[test]
+    fn default_log_filter_silences_font_probe_warning_only() {
+        assert!(!enabled("gpui::text_system", Level::WARN));
+        assert!(enabled("gpui_component::theme::mono_font", Level::WARN));
+        assert!(enabled("vnc::client::connection", Level::INFO));
+        assert!(enabled("gpui::text_system", Level::ERROR));
+    }
 }

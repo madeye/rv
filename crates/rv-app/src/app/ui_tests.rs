@@ -1,4 +1,4 @@
-use super::{AddressBookApp, Modal, ViewMode, WindowRoot};
+use super::{AddressBookApp, Modal, ViewMode};
 use crate::actions::*;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px};
 use gpui_component::Root;
@@ -23,8 +23,7 @@ fn setup(
     let (_, cx) = cx.add_window_view(|window, cx| {
         let app = cx.new(|cx| AddressBookApp::with_book(book, false, "Ready".into(), window, cx));
         entity = Some(app.clone());
-        let shell = cx.new(|_| WindowRoot::new(app));
-        Root::new(shell, window, cx)
+        Root::new(app, window, cx)
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     (entity.unwrap(), cx, dir)

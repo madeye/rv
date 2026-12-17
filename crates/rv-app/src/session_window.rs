@@ -56,10 +56,17 @@ pub fn open(req: ConnectRequest, title: String, session: SessionOptions, cx: &mu
             appears_transparent: true,
             traffic_light_position: Some(point(px(9.), px(9.))),
         });
-        let _ = cx.open_window(window_options, move |window, cx| {
-            let view = cx.new(|cx| SessionView::new(req, title, session, window, cx));
-            cx.new(|cx| gpui_component::Root::new(view, window, cx))
-        });
+        // `open_window` returns a task. Dropping it before it runs cancels the
+        // request, so the address book stays on "Connecting to…" forever.
+        if let Err(error) = cx
+            .open_window(window_options, move |window, cx| {
+                let view = cx.new(|cx| SessionView::new(req, title, session, window, cx));
+                cx.new(|cx| gpui_component::Root::new(view, window, cx))
+            })
+            .await
+        {
+            tracing::error!("failed to open session window: {error:#}");
+        }
     })
     .detach();
 }
@@ -329,7 +336,7 @@ impl SessionView {
         self.pointer_at(position);
     }
 
-    fn wheel(&mut self, ev: &ScrollWheelEvent) {
+    fn wheel(&mut self, ev: &ScrollEvent) {
         let delta = ev.delta.pixel_delta(px(WHEEL_STEP));
         self.wheel_accum.x += f32::from(delta.x);
         self.wheel_accum.y += f32::from(delta.y);
@@ -1238,7 +1245,7 @@ impl Render for SessionView {
                             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
                                 this.pointer_at(ev.position);
                             }))
-                            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, _| {
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
                                 this.wheel(ev);
                             }))
                             .child(self.render_picture(cx)),

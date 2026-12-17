@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
-    Disableable as _, Icon, IconName, Root, Sizable, StyledExt, TitleBar,
+    Disableable as _, Icon, IconName, Sizable, StyledExt, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -25,31 +25,6 @@ use rv_core::{
 use crate::actions::*;
 use crate::session_window;
 use crate::theme;
-
-/// Window body: address book plus GPUI Component overlay layers.
-///
-/// Dialogs must not be painted from inside `AddressBookApp::render` — the
-/// dialog builder would `read` that entity while it is still being updated.
-pub struct WindowRoot {
-    address_book: Entity<AddressBookApp>,
-}
-
-impl WindowRoot {
-    pub fn new(address_book: Entity<AddressBookApp>) -> Self {
-        Self { address_book }
-    }
-}
-
-impl Render for WindowRoot {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .relative()
-            .child(self.address_book.clone())
-            .children(Root::render_dialog_layer(window, cx))
-            .children(Root::render_notification_layer(window, cx))
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
